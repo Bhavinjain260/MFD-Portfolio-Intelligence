@@ -181,16 +181,22 @@ def task_mailback() -> dict:
             return {"ok": True, "msg": "no credentials"}
 
         result = cms.sync_once()
+        retry = result.get("retry", [])
         msg = (
             f"checked={result['checked']} "
             f"downloaded={len(result['downloaded'])} "
             f"parsed={len(result['parsed'])} "
             f"failed={len(result['parse_failed'])} "
             f"no_data={len(result['no_data'])} "
+            f"retry={len(retry)} "
             f"errors={len(result['errors'])}"
         )
         log.info("[MAILBACK] %s", msg)
-        return {"ok": not result.get("errors"), "msg": msg, "result": result}
+        if retry:
+            log.warning("[MAILBACK] %d email(s) 404, left unread for retry: %s",
+                        len(retry), "; ".join(retry))
+        ok = not result.get("errors") and not result.get("parse_failed")
+        return {"ok": ok, "msg": msg, "result": result}
 
     except Exception as e:
         log.exception("[MAILBACK] Failed")

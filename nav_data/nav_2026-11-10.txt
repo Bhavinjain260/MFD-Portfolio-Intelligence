@@ -504,9 +504,6 @@ Union Mutual Fund
 Open Ended Schemes ( Other Scheme - Other  ETFs )
 
 
-Angel One Mutual Fund
-153451;INF1J2R01056;;ANGEL ONE NIFTY 1D RATE LIQUID ETF - GROWTH;1085.2677;10-Nov-2026
-
 Bajaj Finserv Mutual Fund
 152638;INF0QA701854;;Bajaj Finserv Nifty 1D Rate Liquid ETF;1107.1620;10-Nov-2026
 
@@ -927,3 +924,9 @@ UTI Mutual Fund
 
 Zerodha CASE Mutual Fund
 152327;INF0R8F01034;;Zerodha CASE Nifty 1D Rate Liquid ETF - Growth Option;116.8306;10-Nov-2026
+
+Open Ended Schemes ( Exchange Traded Funds (ETFs) - Other ETF )
+
+
+Angel One Mutual Fund
+153451;INF1J2R01056;;ANGEL ONE NIFTY 1D RATE LIQUID ETF - GROWTH;1085.2677;10-Nov-2026

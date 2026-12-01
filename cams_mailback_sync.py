@@ -25,6 +25,9 @@ from datetime import datetime
 
 import pyzipper
 import requests
+import urllib3
+import warnings
+from urllib.parse import urlparse
 
 import data_manager as dm
 import sync_failure_log as sflog
@@ -89,6 +92,18 @@ for rta_config in RTA_CONFIG.values():
 
 BASE_DIR = Path("mailback_sync")
 # POLL_INTERVAL_SECONDS = 7200
+
+# CAMS mailback hosts known to serve an incomplete TLS chain. Only these
+# get the verify=False fallback (in _safe_get), and only after a verified
+# request has failed; every other host stays fully verified. Remove from
+# this set once CAMS fixes their certificate chain.
+TLS_FALLBACK_HOSTS = {
+    "mailback3.camsonline.com",
+}
+
+# PEM file = certifi bundle + CAMS intermediate cert. Set env CAMS_CA_BUNDLE.
+import os
+CAMS_CA_BUNDLE = os.environ.get("CAMS_CA_BUNDLE")
 
 
 # def _poll_loop(interval_seconds: int = POLL_INTERVAL_SECONDS):
@@ -474,6 +489,39 @@ def _mark_seen_safe(
 # ══════════════════════════════════════════════════════════════
 
 
+def _safe_get(url: str, rta: str, report_code: str, timeout: int = 60) -> requests.Response:
+    """
+    GET with verified TLS. If verification fails and the host is listed
+    in TLS_FALLBACK_HOSTS, retry without verification and log the
+    downgrade to sync_failures so it stays visible in the Admin panel.
+    """
+    host = urlparse(url).netloc.lower()
+
+    verify = CAMS_CA_BUNDLE if (CAMS_CA_BUNDLE and host in TLS_FALLBACK_HOSTS) else True
+    try:
+        resp = requests.get(url, timeout=timeout, verify=verify)
+        resp.raise_for_status()
+        return resp
+    except requests.exceptions.SSLError as ssl_err:
+        if host not in TLS_FALLBACK_HOSTS:
+            raise
+        log.warning(
+            "[%s-%s] TLS verify failed for %s (%s) — retrying with verify=False",
+            rta, report_code, host, ssl_err,
+        )
+        sflog.record_failure(
+            source="mailback", stage="tls",
+            rta=rta, report=report_code,
+            msg=f"TLS verification failed for {host}; retried with verify=False",
+            context={"url": url, "error": str(ssl_err)},
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", urllib3.exceptions.InsecureRequestWarning)
+            resp = requests.get(url, timeout=timeout, verify=False)
+        resp.raise_for_status()
+        return resp
+
+
 def _download_and_extract(url: str, rta: str, report_code: str, zip_password: str) -> list[str]:
     """
     Download zip, extract, return list of file paths.
@@ -485,8 +533,7 @@ def _download_and_extract(url: str, rta: str, report_code: str, zip_password: st
     log.info("[%s-%s] Downloading %s", rta, report_code, url)
 
     try:
-        resp = requests.get(url, timeout=60)
-        resp.raise_for_status()
+        resp = _safe_get(url, rta, report_code)
     except Exception as e:
         sflog.record_failure(
             source="mailback", stage="fetch",
@@ -602,54 +649,54 @@ def _parse_and_move(path_str: str, rta: str, report_code: str) -> dict:
 
 
 # ══════════════════════════════════════════════════════════════
-# AUTO-PARSE + AUTO-MOVE
-# ══════════════════════════════════════════════════════════════
-def _parse_and_move(path_str: str, rta: str, report_code: str) -> dict:
-    """
-    Parse one extracted file into the DB. On success: move to done/.
+# # AUTO-PARSE + AUTO-MOVE
+# # ══════════════════════════════════════════════════════════════
+# def _parse_and_move(path_str: str, rta: str, report_code: str) -> dict:
+#     """
+#     Parse one extracted file into the DB. On success: move to done/.
 
-    Zero-row files (header-only) are considered a successful no-op —
-    they get moved to done/ so they don't get retried every run, and
-    are logged at INFO rather than WARNING.
-    """
-    path = Path(path_str)
-    rta_config = RTA_CONFIG[rta]
-    parser = rta_config["parsers"].get(report_code)
+#     Zero-row files (header-only) are considered a successful no-op —
+#     they get moved to done/ so they don't get retried every run, and
+#     are logged at INFO rather than WARNING.
+#     """
+#     path = Path(path_str)
+#     rta_config = RTA_CONFIG[rta]
+#     parser = rta_config["parsers"].get(report_code)
 
-    if parser is None:
-        return {"path": path_str, "ok": False, "msg": f"No parser mapped for {rta}-{report_code}"}
+#     if parser is None:
+#         return {"path": path_str, "ok": False, "msg": f"No parser mapped for {rta}-{report_code}"}
 
-    try:
-        with open(path, "rb") as f:
-            ok, msg, _preview = parser(f, replace=False)
-    except Exception as e:
-        log.exception("[%s-%s] Parse failed for %s", rta, report_code, path.name)
-        return {"path": path_str, "ok": False, "msg": f"Exception: {e}"}
+#     try:
+#         with open(path, "rb") as f:
+#             ok, msg, _preview = parser(f, replace=False)
+#     except Exception as e:
+#         log.exception("[%s-%s] Parse failed for %s", rta, report_code, path.name)
+#         return {"path": path_str, "ok": False, "msg": f"Exception: {e}"}
 
-    # Empty data is not an error — treat as a successful no-op.
-    if not ok and "0 rows found" in str(msg):
-        log.info("[%s-%s] %s contains 0 data rows — moving to done (no-op)",
-                 rta, report_code, path.name)
-        done_dir = path.parent / "done"
-        done_dir.mkdir(parents=True, exist_ok=True)
-        dest = done_dir / path.name
-        if dest.exists():
-            dest = done_dir / f"{path.stem}_{int(time.time())}{path.suffix}"
-        path.rename(dest)
-        return {"path": str(dest), "ok": True, "msg": "empty (0 rows) — ignored"}
+#     # Empty data is not an error — treat as a successful no-op.
+#     if not ok and "0 rows found" in str(msg):
+#         log.info("[%s-%s] %s contains 0 data rows — moving to done (no-op)",
+#                  rta, report_code, path.name)
+#         done_dir = path.parent / "done"
+#         done_dir.mkdir(parents=True, exist_ok=True)
+#         dest = done_dir / path.name
+#         if dest.exists():
+#             dest = done_dir / f"{path.stem}_{int(time.time())}{path.suffix}"
+#         path.rename(dest)
+#         return {"path": str(dest), "ok": True, "msg": "empty (0 rows) — ignored"}
 
-    if not ok:
-        log.warning("[%s-%s] Parser returned error: %s", rta, report_code, msg)
-        return {"path": path_str, "ok": False, "msg": msg}
+#     if not ok:
+#         log.warning("[%s-%s] Parser returned error: %s", rta, report_code, msg)
+#         return {"path": path_str, "ok": False, "msg": msg}
 
-    done_dir = path.parent / "done"
-    done_dir.mkdir(parents=True, exist_ok=True)
-    dest = done_dir / path.name
-    if dest.exists():
-        dest = done_dir / f"{path.stem}_{int(time.time())}{path.suffix}"
-    path.rename(dest)
-    log.info("[%s-%s] Parsed and moved to %s", rta, report_code, dest)
-    return {"path": str(dest), "ok": True, "msg": msg}
+#     done_dir = path.parent / "done"
+#     done_dir.mkdir(parents=True, exist_ok=True)
+#     dest = done_dir / path.name
+#     if dest.exists():
+#         dest = done_dir / f"{path.stem}_{int(time.time())}{path.suffix}"
+#     path.rename(dest)
+#     log.info("[%s-%s] Parsed and moved to %s", rta, report_code, dest)
+#     return {"path": str(dest), "ok": True, "msg": msg}
 
 
 def parse_pending_files() -> dict:
@@ -746,6 +793,11 @@ def _extract_download_url(body: str) -> str | None:
     return None
 
 
+def _request_id(subject: str) -> str | None:
+    m = re.search(r"(?:Request\s*Id|Ref\.?\s*No\.?)\s*:\s*(\w+)", subject, re.I)
+    return m.group(1) if m else None
+
+
 # ══════════════════════════════════════════════════════════════
 # MAIN SYNC (FIXED: reconnect on socket errors)
 # ══════════════════════════════════════════════════════════════
@@ -769,7 +821,10 @@ def sync_once() -> dict:
         "downloaded": [],
         "parsed": [],
         "parse_failed": [],
+        "retry": [],
     }
+    done_ids: set[str] = set()
+    retry_404: list = []
 
     imap = None
     try:
@@ -783,10 +838,11 @@ def sync_once() -> dict:
                 continue
 
             sender = config["sender"]
+            query = f'(UNSEEN FROM "{sender}" SUBJECT "{config["subject_filter"]}")'
             
             # Search with reconnect on error
             try:
-                ok, msg_ids = _search_safe(imap, f'(UNSEEN FROM "{sender}")')
+                ok, msg_ids = _search_safe(imap, query)
             except (imaplib.IMAP4.abort, OSError, EOFError):
                 log.warning("[%s] Search failed, reconnecting...", rta)
                 try:
@@ -860,17 +916,30 @@ def sync_once() -> dict:
                 try:
                     saved = _download_and_extract(url, rta, report_code, zip_password)
                 except Exception as e:
-                    results["errors"].append(f"{rta}: {subject} — {e}")
-                    log.exception("[%s-%s] Download/extract failed", rta, report_code)
-                    # Leave this one UNREAD so the next cycle retries it.
-                    # Download failures are usually transient (expired URL,
-                    # network blip) and re-attempting is correct here.
+                    is_404 = (
+                        isinstance(e, requests.exceptions.HTTPError)
+                        and e.response is not None
+                        and e.response.status_code == 404
+                    )
+                    if is_404:
+                        log.warning("[%s-%s] 404 (not ready/stale) — will retry: %s",
+                                    rta, report_code, subject[:80])
+                        results["retry"].append(f"{rta}: {subject}")
+                        retry_404.append((rta, mid, report_code, subject, _request_id(subject)))
+                    else:
+                        results["errors"].append(f"{rta}: {subject} — {e}")
+                        log.exception("[%s-%s] Download/extract failed", rta, report_code)
+                    # Left UNREAD so the next cycle retries it.
                     continue
 
                 # Download succeeded — mark the email as read now, so even
                 # if parsing later fails, we don't re-download the same zip
                 # every cycle. Failures are captured in sync_failures.log.
                 _mark_seen_safe(imap, mid, rta=rta, report=report_code, subject=subject)
+
+                rid = _request_id(subject)
+                if rid:
+                    done_ids.add(rid)
 
                 # Empty ZIP → treat as no_data, not as a download
                 if not saved:
@@ -890,6 +959,18 @@ def sync_once() -> dict:
                     res["report"] = report_code
                     res["file"] = Path(path_str).name
                     (results["parsed"] if res["ok"] else results["parse_failed"]).append(res)
+
+        # ── Close 404'd emails whose request already downloaded via another host ──
+        still_retry = []
+        for rta_, mid_, code_, subj_, rid_ in retry_404:
+            if rid_ and rid_ in done_ids:
+                log.info("[%s-%s] 404 duplicate of downloaded %s — marking read",
+                         rta_, code_, rid_)
+                _mark_seen_safe(imap, mid_, rta=rta_, report=code_, subject=subj_)
+            else:
+                still_retry.append(subj_)
+        results["retry"] = [f"{r}" for r in results["retry"]
+                            if any(s in r for s in still_retry)]
 
         # ── Sweep pending files ──
         leftover = parse_pending_files()
