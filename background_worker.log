@@ -18118,3 +18118,108 @@ requests.exceptions.HTTPError: 404 Client Error: Not Found for url: https://kfin
 2026-12-01 15:39:47,643 [INFO] [manual] background_worker | BACKGROUND WORKER RUN COMPLETE  @ 2026-12-01T15:39:47  (trigger=manual)
 2026-12-01 15:39:47,643 [INFO] [manual] background_worker | ======================================================================
 2026-12-01 15:39:47,645 [INFO] [manual] background_worker | [WORKER] data_version bumped
+2026-12-01 15:57:22,841 [INFO] [manual] background_worker | ======================================================================
+2026-12-01 15:57:22,842 [INFO] [manual] background_worker | BACKGROUND WORKER RUN  @ 2026-12-01T15:57:22  (trigger=manual, pid=3924)
+2026-12-01 15:57:22,842 [INFO] [manual] background_worker | ======================================================================
+2026-12-01 15:57:25,945 [INFO] [manual] background_worker | [MAILBACK] Starting
+2026-12-01 15:57:29,037 [INFO] [manual] mailback_sync | [IMAP] Connected
+2026-12-01 15:57:29,422 [INFO] [manual] mailback_sync | [CAMS] Found 0 unread mailback emails
+2026-12-01 15:57:29,756 [INFO] [manual] mailback_sync | [KFinTech] Found 3 unread mailback emails
+2026-12-01 15:57:30,104 [INFO] [manual] mailback_sync | [KFinTech] Processing email: Subscribed Master AUM/Investor Master Details Report for Ref. No.
+ : WBMST9447075
+2026-12-01 15:57:30,117 [INFO] [manual] mailback_sync | [KFinTech-MFSD211] Report code resolved
+2026-12-01 15:57:30,122 [INFO] [manual] mailback_sync | [KFinTech-MFSD211] Download URL found
+2026-12-01 15:57:30,122 [INFO] [manual] mailback_sync | [KFinTech-MFSD211] Downloading https://scdelivery.kfintech.com/c/?u=iuuqt%3B00ett%2Flgjoufdi%2Fdpn0ettepxompbe0sfqpsut0hfofsbuf%40rszuzqf%3EV%7BO9W1KOV2R6OER4NEd2PUh4PEBygEJxNkZyNUJy&p=qqttqbdb.bqeesknn--343637578-715CF40F-DDB1-4580-BCD2-6465FB718598.85.1&e=s1
+2026-12-01 15:57:31,369 [WARNING] [manual] mailback_sync | [KFinTech-MFSD211] 404 (not ready/stale) — will retry: Subscribed Master AUM/Investor Master Details Report for Ref. No.
+ : WBMST94470
+2026-12-01 15:57:31,818 [INFO] [manual] mailback_sync | [KFinTech] Processing email: Subscribed Transaction Feeds Report for Ref. No. : WBTRN29458988
+2026-12-01 15:57:31,824 [INFO] [manual] mailback_sync | [KFinTech-MFSD201] Report code resolved
+2026-12-01 15:57:31,826 [INFO] [manual] mailback_sync | [KFinTech-MFSD201] Download URL found
+2026-12-01 15:57:31,826 [INFO] [manual] mailback_sync | [KFinTech-MFSD201] Downloading https://scdelivery.kfintech.com/c/?u=iuuqt%3B00ett%2Flgjoufdi%2Fdpn0ettepxompbe0sfqpsut0hfofsbuf%40rszuzqf%3EV%7BO9W1KVVl5zPUR2PEl5PEd4NkVzNIxzNEJ3NUFzNR%3E%3E&p=qqttqbdb.bqeesknn--343637611-CD0750F0-A6BB-4355-8B07-B2DA6DBDC084.185.1&e=s1
+2026-12-01 15:57:32,952 [WARNING] [manual] mailback_sync | [KFinTech-MFSD201] 404 (not ready/stale) — will retry: Subscribed Transaction Feeds Report for Ref. No. : WBTRN29458988
+2026-12-01 15:57:33,320 [INFO] [manual] mailback_sync | [KFinTech] Processing email: Subscribed SIP Registrations Report for Ref. No. : WSREG8279819
+2026-12-01 15:57:33,322 [INFO] [manual] mailback_sync | [KFinTech-MFSD243] Report code resolved
+2026-12-01 15:57:33,322 [INFO] [manual] mailback_sync | [KFinTech-MFSD243] Download URL found
+2026-12-01 15:57:33,322 [INFO] [manual] mailback_sync | [KFinTech-MFSD243] Downloading https://scdelivery.kfintech.com/c/?u=iuuqt%3B00ett%2Flgjoufdi%2Fdpn0ettepxompbe0sfqpsut0hfofsbuf%40rszuzqf%3EV%7BO9W2OTSVd5Nkd6PEF6OUh2Nkd5gEJxNkZyNUJy&p=qqttqbdb.bqeesknn--343647351-4B168CD2-ED07-4779-B678-7B9B08C3F867.116.1&e=s1
+2026-12-01 15:57:34,364 [WARNING] [manual] mailback_sync | [KFinTech-MFSD243] 404 (not ready/stale) — will retry: Subscribed SIP Registrations Report for Ref. No. : WSREG8279819
+2026-12-01 15:57:40,311 [ERROR] [manual] background_worker | [MAILBACK] Failed
+Traceback (most recent call last):
+  File "/root/projects/MFD-Portfolio-Intelligence/background_worker.py", line 183, in task_mailback
+    result = cms.sync_once()
+  File "/root/projects/MFD-Portfolio-Intelligence/cams_mailback_sync.py", line 995, in sync_once
+    dm.set_credential("mailback_last_sync_at", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/projects/MFD-Portfolio-Intelligence/data_manager.py", line 349, in set_credential
+    conn.execute("""
+    ~~~~~~~~~~~~^^^^
+        INSERT INTO sync_credentials (key, value)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    ...<3 lines>...
+            updated_at = CURRENT_TIMESTAMP
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    """, (key, value))
+    ^^^^^^^^^^^^^^^^^^
+sqlite3.OperationalError: database is locked
+2026-12-01 15:57:40,342 [INFO] [manual] background_worker | [mailback] -> FAIL
+2026-12-01 15:57:40,343 [INFO] [manual] background_worker | [NAV-LIVE] Starting
+2026-12-01 15:57:40,354 [INFO] [manual] nav_service | [AMFI] Downloading NAV file from https://portal.amfiindia.com/spages/NAVAll.txt
+2026-12-01 15:57:41,181 [INFO] [manual] nav_service | [NAV-PARSE] Parsed 14112 records | column counts seen: {8: 14245}
+2026-12-01 15:57:41,198 [INFO] [manual] nav_service | [NAV-SAVE] Saved nav_data/nav_2026-11-30.txt: 1534180 bytes, 18016 rows (source=live)
+2026-12-01 15:57:41,208 [INFO] [manual] nav_service | [AMFI] NAV file overwritten: nav_data/nav_2026-11-30.txt (1534180 bytes, 18315 lines) | NAV Date: 2026-11-30
+2026-12-01 15:57:41,213 [INFO] [manual] nav_service | [NAV-DB] File ready. Starting database ingestion for nav_data/nav_2026-11-30.txt...
+2026-12-01 15:57:47,741 [INFO] [manual] nav_db | [NAV-DB] Ingested 4339 records (skipped 0) for date 2026-11-30
+2026-12-01 15:57:47,744 [INFO] [manual] nav_service | [NAV-DB] Success: Inserted 4339 NAV records
+2026-12-01 15:57:47,744 [INFO] [manual] background_worker | [NAV-LIVE] ok=True ran=True reason=downloaded and ingested
+2026-12-01 15:57:47,744 [INFO] [manual] background_worker | [nav_live] -> OK
+2026-12-01 15:57:47,744 [INFO] [manual] background_worker | [NAV-PREV] Starting
+2026-12-01 15:57:47,849 [INFO] [manual] nav_service | [AMFI-HIST] Already have 2026-11-27 — skipping fetch
+2026-12-01 15:57:47,849 [INFO] [manual] background_worker | [NAV-PREV] ok=True ran=False reason=already have 2026-11-27
+2026-12-01 15:57:47,849 [INFO] [manual] background_worker | [nav_previous] -> OK
+2026-12-01 15:57:47,849 [INFO] [manual] background_worker | BACKGROUND WORKER RUN COMPLETE  @ 2026-12-01T15:57:47  (trigger=manual)
+2026-12-01 15:57:47,849 [INFO] [manual] background_worker | ======================================================================
+2026-12-01 15:57:47,852 [INFO] [manual] background_worker | [WORKER] data_version bumped
+2026-12-01 15:59:30,619 [INFO] [manual] background_worker | ======================================================================
+2026-12-01 15:59:30,620 [INFO] [manual] background_worker | BACKGROUND WORKER RUN  @ 2026-12-01T15:59:30  (trigger=manual, pid=7718)
+2026-12-01 15:59:30,620 [INFO] [manual] background_worker | ======================================================================
+2026-12-01 15:59:31,856 [INFO] [manual] background_worker | [MAILBACK] Starting
+2026-12-01 15:59:34,573 [INFO] [manual] mailback_sync | [IMAP] Connected
+2026-12-01 15:59:35,370 [INFO] [manual] mailback_sync | [CAMS] Found 0 unread mailback emails
+2026-12-01 15:59:36,560 [INFO] [manual] mailback_sync | [KFinTech] Found 3 unread mailback emails
+2026-12-01 15:59:37,225 [INFO] [manual] mailback_sync | [KFinTech] Processing email: Subscribed Master AUM/Investor Master Details Report for Ref. No.
+ : WBMST9447075
+2026-12-01 15:59:37,259 [INFO] [manual] mailback_sync | [KFinTech-MFSD211] Report code resolved
+2026-12-01 15:59:37,270 [INFO] [manual] mailback_sync | [KFinTech-MFSD211] Download URL found
+2026-12-01 15:59:37,277 [INFO] [manual] mailback_sync | [KFinTech-MFSD211] Downloading https://scdelivery.kfintech.com/c/?u=iuuqt%3B00ett%2Flgjoufdi%2Fdpn0ettepxompbe0sfqpsut0hfofsbuf%40rszuzqf%3EV%7BO9W1KOV2R6OER4NEd2PUh4PEBygEJxNkZyNUJy&p=qqttqbdb.bqeesknn--343637578-715CF40F-DDB1-4580-BCD2-6465FB718598.85.1&e=s1
+2026-12-01 15:59:38,354 [WARNING] [manual] mailback_sync | [KFinTech-MFSD211] 404 (not ready/stale) — will retry: Subscribed Master AUM/Investor Master Details Report for Ref. No.
+ : WBMST94470
+2026-12-01 15:59:39,296 [INFO] [manual] mailback_sync | [KFinTech] Processing email: Subscribed Transaction Feeds Report for Ref. No. : WBTRN29458988
+2026-12-01 15:59:39,298 [INFO] [manual] mailback_sync | [KFinTech-MFSD201] Report code resolved
+2026-12-01 15:59:39,298 [INFO] [manual] mailback_sync | [KFinTech-MFSD201] Download URL found
+2026-12-01 15:59:39,298 [INFO] [manual] mailback_sync | [KFinTech-MFSD201] Downloading https://scdelivery.kfintech.com/c/?u=iuuqt%3B00ett%2Flgjoufdi%2Fdpn0ettepxompbe0sfqpsut0hfofsbuf%40rszuzqf%3EV%7BO9W1KVVl5zPUR2PEl5PEd4NkVzNIxzNEJ3NUFzNR%3E%3E&p=qqttqbdb.bqeesknn--343637611-CD0750F0-A6BB-4355-8B07-B2DA6DBDC084.185.1&e=s1
+2026-12-01 15:59:40,099 [WARNING] [manual] mailback_sync | [KFinTech-MFSD201] 404 (not ready/stale) — will retry: Subscribed Transaction Feeds Report for Ref. No. : WBTRN29458988
+2026-12-01 15:59:40,661 [INFO] [manual] mailback_sync | [KFinTech] Processing email: Subscribed SIP Registrations Report for Ref. No. : WSREG8279819
+2026-12-01 15:59:40,664 [INFO] [manual] mailback_sync | [KFinTech-MFSD243] Report code resolved
+2026-12-01 15:59:40,664 [INFO] [manual] mailback_sync | [KFinTech-MFSD243] Download URL found
+2026-12-01 15:59:40,665 [INFO] [manual] mailback_sync | [KFinTech-MFSD243] Downloading https://scdelivery.kfintech.com/c/?u=iuuqt%3B00ett%2Flgjoufdi%2Fdpn0ettepxompbe0sfqpsut0hfofsbuf%40rszuzqf%3EV%7BO9W2OTSVd5Nkd6PEF6OUh2Nkd5gEJxNkZyNUJy&p=qqttqbdb.bqeesknn--343647351-4B168CD2-ED07-4779-B678-7B9B08C3F867.116.1&e=s1
+2026-12-01 15:59:41,936 [WARNING] [manual] mailback_sync | [KFinTech-MFSD243] 404 (not ready/stale) — will retry: Subscribed SIP Registrations Report for Ref. No. : WSREG8279819
+2026-12-01 15:59:43,031 [INFO] [manual] background_worker | [MAILBACK] checked=3 downloaded=0 parsed=0 failed=0 no_data=0 retry=3 errors=0
+2026-12-01 15:59:43,031 [WARNING] [manual] background_worker | [MAILBACK] 3 email(s) 404, left unread for retry: KFinTech: Subscribed Master AUM/Investor Master Details Report for Ref. No.
+ : WBMST9447075; KFinTech: Subscribed Transaction Feeds Report for Ref. No. : WBTRN29458988; KFinTech: Subscribed SIP Registrations Report for Ref. No. : WSREG8279819
+2026-12-01 15:59:43,031 [INFO] [manual] background_worker | [mailback] -> OK
+2026-12-01 15:59:43,031 [INFO] [manual] background_worker | [NAV-LIVE] Starting
+2026-12-01 15:59:43,035 [INFO] [manual] nav_service | [AMFI] Downloading NAV file from https://portal.amfiindia.com/spages/NAVAll.txt
+2026-12-01 15:59:43,838 [INFO] [manual] nav_service | [NAV-PARSE] Parsed 14112 records | column counts seen: {8: 14245}
+2026-12-01 15:59:43,854 [INFO] [manual] nav_service | [NAV-SAVE] Saved nav_data/nav_2026-11-30.txt: 1534180 bytes, 18016 rows (source=live)
+2026-12-01 15:59:43,864 [INFO] [manual] nav_service | [AMFI] NAV file overwritten: nav_data/nav_2026-11-30.txt (1534180 bytes, 18315 lines) | NAV Date: 2026-11-30
+2026-12-01 15:59:43,871 [INFO] [manual] nav_service | [NAV-DB] File ready. Starting database ingestion for nav_data/nav_2026-11-30.txt...
+2026-12-01 15:59:44,763 [INFO] [manual] nav_db | [NAV-DB] Ingested 4339 records (skipped 0) for date 2026-11-30
+2026-12-01 15:59:44,768 [INFO] [manual] nav_service | [NAV-DB] Success: Inserted 4339 NAV records
+2026-12-01 15:59:44,769 [INFO] [manual] background_worker | [NAV-LIVE] ok=True ran=True reason=downloaded and ingested
+2026-12-01 15:59:44,769 [INFO] [manual] background_worker | [nav_live] -> OK
+2026-12-01 15:59:44,769 [INFO] [manual] background_worker | [NAV-PREV] Starting
+2026-12-01 15:59:44,822 [INFO] [manual] nav_service | [AMFI-HIST] Already have 2026-11-27 — skipping fetch
+2026-12-01 15:59:44,822 [INFO] [manual] background_worker | [NAV-PREV] ok=True ran=False reason=already have 2026-11-27
+2026-12-01 15:59:44,822 [INFO] [manual] background_worker | [nav_previous] -> OK
+2026-12-01 15:59:44,822 [INFO] [manual] background_worker | BACKGROUND WORKER RUN COMPLETE  @ 2026-12-01T15:59:44  (trigger=manual)
+2026-12-01 15:59:44,822 [INFO] [manual] background_worker | ======================================================================
+2026-12-01 15:59:44,823 [INFO] [manual] background_worker | [WORKER] data_version bumped
