@@ -9,6 +9,8 @@ FIXES:
 - Reconnect on IMAP socket EOF errors
 - Per-email fetch retry logic
 - Keep-alive (NOOP) on connection idle
+- CAMS: Gmail IMAP SUBJECT search is word-based, so "WBR" never matched
+  "WBR2." / "WBR9." etc. CAMS subject filtering is now done in Python.
 """
 
 import imaplib
@@ -46,10 +48,11 @@ IMAP_KEEPALIVE_INTERVAL = 300  # 5 min
 RTA_CONFIG = {
     "CAMS": {
         "sender": "donotreply@camsonline.com",
-        # IMAP-level subject filter. Only emails whose subject contains this
-        # substring are pulled. Real CAMS reports always include "WBR" in
-        # the subject; OTPs, empanelment notices, and circulars do not.
-        "subject_filter": "WBR",
+        # IMAP-level subject filter. Gmail IMAP SUBJECT search matches whole
+        # words, not substrings, so "WBR" does NOT match "WBR2." / "WBR9.".
+        # None = no IMAP subject filter; CAMS subjects are filtered in
+        # Python instead (see the WBR check in sync_once()).
+        "subject_filter": None,
         "reports": ["WBR2", "WBR9", "WBR49", "WBR77", "WBR4"],
         "parsers": {
             "WBR2": dm.parse_cams_wbr2_transaction,
@@ -62,10 +65,10 @@ RTA_CONFIG = {
     },
     "KFinTech": {
         "sender": "distributorcare@kfintech.com",
-        # Real KFinTech reports start with "Subscribed ...". This excludes
-        # the investor-master/transaction notifications that are actually
-        # just confirmations sent under a different email flow.
-        "subject_filter": "Subscribed",
+        # No IMAP subject filter: KFinTech subjects vary ("Subscribed ..." vs
+        # "Transaction Feeds Report for Ref.No:..."). Emails without a
+        # recognisable report code are marked read in sync_once().
+        "subject_filter": None,
         "reports": [
             "MFSD201", "MFSD211", "MFSD205", "MFSD243", "MFSD203",
             "MFSD307", "MFSD313", "MFSD311",
@@ -427,63 +430,6 @@ def _mark_seen_safe(
     return False
 
 
-# def _mark_seen_safe(
-#     imap,
-#     mid: bytes,
-#     rta: str = "",
-#     report: str = "",
-#     subject: str = "",
-#     max_retries: int = 3,
-# ) -> bool:
-#     """
-#     Mark an email as read (\\Seen). Retries a few times because IMAP
-#     connections do occasionally drop mid-loop. Logs a failure record if
-#     every attempt fails, so a stuck-in-unread-forever email shows up in
-#     the Admin > Sync Failures panel instead of silently looping.
-
-#     Returns True on success, False if all attempts failed.
-#     """
-#     for attempt in range(max_retries):
-#         try:
-#             status, _ = imap.store(mid, "+FLAGS", "\\Seen")
-#             if status == "OK":
-#                 return True
-#             log.warning(
-#                 "[IMAP-MARK-SEEN] attempt %d/%d: unexpected status %r for %s",
-#                 attempt + 1, max_retries, status, mid.decode(errors="replace"),
-#             )
-#         except (imaplib.IMAP4.abort, OSError, EOFError, BrokenPipeError) as e:
-#             log.warning(
-#                 "[IMAP-MARK-SEEN] attempt %d/%d socket error for %s: %s",
-#                 attempt + 1, max_retries, mid.decode(errors="replace"), type(e).__name__,
-#             )
-#             if attempt < max_retries - 1:
-#                 time.sleep(0.5)
-#                 try:
-#                     imap.noop()
-#                 except Exception:
-#                     # noop() itself failed — bail and let the caller retry next cycle
-#                     pass
-#         except Exception as e:
-#             log.warning(
-#                 "[IMAP-MARK-SEEN] attempt %d/%d unexpected error for %s: %s",
-#                 attempt + 1, max_retries, mid.decode(errors="replace"), e,
-#             )
-
-#     # Every attempt failed — record it so it's visible in the Admin panel.
-#     log.error(
-#         "[IMAP-MARK-SEEN] Could not mark %s as read after %d attempts (subject: %r)",
-#         mid.decode(errors="replace"), max_retries, subject[:100],
-#     )
-#     sflog.record_failure(
-#         source="mailback", stage="mark_seen",
-#         rta=rta, report=report,
-#         msg=f"Failed to mark email as read after {max_retries} attempts: {subject[:200]}",
-#         context={"msg_id": mid.decode(errors="replace")},
-#     )
-#     return False
-
-
 # ══════════════════════════════════════════════════════════════
 # DOWNLOAD + EXTRACT
 # ══════════════════════════════════════════════════════════════
@@ -648,57 +594,6 @@ def _parse_and_move(path_str: str, rta: str, report_code: str) -> dict:
     return {"path": str(dest), "ok": True, "msg": msg}
 
 
-# ══════════════════════════════════════════════════════════════
-# # AUTO-PARSE + AUTO-MOVE
-# # ══════════════════════════════════════════════════════════════
-# def _parse_and_move(path_str: str, rta: str, report_code: str) -> dict:
-#     """
-#     Parse one extracted file into the DB. On success: move to done/.
-
-#     Zero-row files (header-only) are considered a successful no-op —
-#     they get moved to done/ so they don't get retried every run, and
-#     are logged at INFO rather than WARNING.
-#     """
-#     path = Path(path_str)
-#     rta_config = RTA_CONFIG[rta]
-#     parser = rta_config["parsers"].get(report_code)
-
-#     if parser is None:
-#         return {"path": path_str, "ok": False, "msg": f"No parser mapped for {rta}-{report_code}"}
-
-#     try:
-#         with open(path, "rb") as f:
-#             ok, msg, _preview = parser(f, replace=False)
-#     except Exception as e:
-#         log.exception("[%s-%s] Parse failed for %s", rta, report_code, path.name)
-#         return {"path": path_str, "ok": False, "msg": f"Exception: {e}"}
-
-#     # Empty data is not an error — treat as a successful no-op.
-#     if not ok and "0 rows found" in str(msg):
-#         log.info("[%s-%s] %s contains 0 data rows — moving to done (no-op)",
-#                  rta, report_code, path.name)
-#         done_dir = path.parent / "done"
-#         done_dir.mkdir(parents=True, exist_ok=True)
-#         dest = done_dir / path.name
-#         if dest.exists():
-#             dest = done_dir / f"{path.stem}_{int(time.time())}{path.suffix}"
-#         path.rename(dest)
-#         return {"path": str(dest), "ok": True, "msg": "empty (0 rows) — ignored"}
-
-#     if not ok:
-#         log.warning("[%s-%s] Parser returned error: %s", rta, report_code, msg)
-#         return {"path": path_str, "ok": False, "msg": msg}
-
-#     done_dir = path.parent / "done"
-#     done_dir.mkdir(parents=True, exist_ok=True)
-#     dest = done_dir / path.name
-#     if dest.exists():
-#         dest = done_dir / f"{path.stem}_{int(time.time())}{path.suffix}"
-#     path.rename(dest)
-#     log.info("[%s-%s] Parsed and moved to %s", rta, report_code, dest)
-#     return {"path": str(dest), "ok": True, "msg": msg}
-
-
 def parse_pending_files() -> dict:
     """Scan all RTA folders for unparsed files, parse + move each."""
     results = {"parsed": [], "failed": []}
@@ -838,8 +733,11 @@ def sync_once() -> dict:
                 continue
 
             sender = config["sender"]
-            query = f'(UNSEEN FROM "{sender}" SUBJECT "{config["subject_filter"]}")'
-            
+            if config.get("subject_filter"):
+                query = f'(UNSEEN FROM "{sender}" SUBJECT "{config["subject_filter"]}")'
+            else:
+                query = f'(UNSEEN FROM "{sender}")'
+
             # Search with reconnect on error
             try:
                 ok, msg_ids = _search_safe(imap, query)
@@ -850,8 +748,8 @@ def sync_once() -> dict:
                 except:
                     pass
                 imap = _get_imap_connection()
-                ok, msg_ids = _search_safe(imap, f'(UNSEEN FROM "{sender}")')
-            
+                ok, msg_ids = _search_safe(imap, query)
+
             if not ok:
                 results["errors"].append(f"{rta}: IMAP search failed")
                 continue
@@ -875,6 +773,13 @@ def sync_once() -> dict:
 
                 msg = email.message_from_bytes(msg_data)
                 subject = _decode_subject(msg.get("Subject"))
+
+                # CAMS: no IMAP-level subject filter, so skip non-report mails
+                # here (receipts, OTPs). Left unread on purpose.
+                if rta == "CAMS" and not re.match(r"\s*WBR\d+", subject):
+                    log.info("[CAMS] Skipping non-WBR email: %s", subject[:80])
+                    continue
+
                 body = _get_body_text(msg)
 
                 log.info("[%s] Processing email: %s", rta, subject[:100])
