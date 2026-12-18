@@ -1,36 +1,29 @@
-"""Filesystem layout. The ONLY place paths are constructed.
-
-Bug class this fixes: init_db.py used a relative "mfd_local.db" while
-data_manager.py used dirname(__file__). Cron had a different cwd from
-Streamlit, so the worker wrote to one DB while the app read another.
-
-Rule: every DB path resolution goes through this module. Nothing else
-in the codebase constructs a path to SQLite or to the data dirs.
 """
-from __future__ import annotations
+db/paths.py — every filesystem location in one place.
 
+All paths are env-overridable; defaults resolve relative to the project
+root (the directory that contains the db/ package).
+"""
+import os
 from pathlib import Path
 
-# mfd/db/paths.py → mfd/
-ROOT = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-# Runtime data — gitignored, backed up separately
-DATA_DIR = ROOT / "data"
-DB_PATH = DATA_DIR / "mfd.db"
+# ── SQLite ──
+DB_PATH = os.environ.get("MFD_DB_PATH", str(PROJECT_ROOT / "mfd_local.db"))
 
-# Sub-dirs
-NAV_DIR = DATA_DIR / "nav_snapshots"
-MAIL_DIR = DATA_DIR / "mail_attachments"
+# ── data_version counter (cross-process cache-bust signal) ──
+DATA_VERSION_FILE = Path(os.environ.get(
+    "DATA_VERSION_FILE", str(PROJECT_ROOT / ".data_version")))
 
-# Logs — also gitignored
-LOGS_DIR = ROOT / "logs"
+# ── background worker ──
+WORKER_STAMP_FILE    = os.environ.get("WORKER_STAMP_FILE",
+                                      str(PROJECT_ROOT / ".worker_run_stamp"))
+WORKER_DEBOUNCE_FILE = os.environ.get("WORKER_DEBOUNCE_FILE",
+                                      str(PROJECT_ROOT / ".worker_catchup_debounce"))
+WORKER_LOCK = os.environ.get("WORKER_LOCK", "/tmp/background_worker.lock")
+WORKER_LOG  = os.environ.get("WORKER_LOG",  str(PROJECT_ROOT / "background_worker.log"))
 
-
-def ensure_dirs() -> None:
-    """Create runtime directories if missing. Idempotent, cheap.
-
-    Called from get_conn() so the first DB call in any process creates
-    the layout. Cheap enough to call unconditionally.
-    """
-    for d in (DATA_DIR, NAV_DIR, MAIL_DIR, LOGS_DIR):
-        d.mkdir(parents=True, exist_ok=True)
+# ── BSE scheme master downloads ──
+BSE_SCHEME_DIR = os.environ.get(
+    "BSE_SCHEME_DIR", "Reports/Bse/scheme_master_auto_download")
