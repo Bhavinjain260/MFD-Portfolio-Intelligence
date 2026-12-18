@@ -1,0 +1,233 @@
+Complete folder structure for the fresh start
+text
+mfd/
+├── .streamlit/
+│   └── config.toml
+├── .env.example
+├── .gitignore
+├── pyproject.toml
+├── README.md
+├── app.py
+├── config.py
+├── cache.py
+│
+├── db/
+│   ├── __init__.py
+│   ├── paths.py
+│   ├── connection.py
+│   ├── migrations.py
+│   └── schema.sql
+│
+├── ingest/
+│   ├── __init__.py
+│   ├── common.py
+│   ├── cams.py
+│   ├── kfin.py
+│   ├── bse.py
+│   ├── amfi_nav.py
+│   └── mailback.py
+│
+├── domain/
+│   ├── __init__.py
+│   ├── fifo.py
+│   ├── xirr.py
+│   ├── holdings.py
+│   ├── clients.py
+│   ├── brokerage.py
+│   ├── capital_gain.py
+│   └── nav_lookup.py
+│
+├── services/
+│   ├── __init__.py
+│   ├── worker_status.py
+│   ├── mailback_sync.py
+│   ├── email_templates.py
+│   └── dq.py
+│
+├── worker/
+│   ├── __init__.py
+│   ├── run.py
+│   └── systemd/
+│       ├── mfd-worker.service
+│       └── mfd-worker.timer
+│
+├── pages/
+│   ├── __init__.py
+│   ├── dashboard.py
+│   ├── clients.py
+│   ├── transactions.py
+│   ├── capital_gain.py
+│   ├── valuation.py
+│   ├── brokerage.py
+│   ├── family.py
+│   ├── recon.py
+│   └── admin.py
+│
+├── ui/
+│   ├── __init__.py
+│   ├── sidebar.py
+│   ├── client_selector.py
+│   ├── formatting.py
+│   └── theme.py
+│
+├── reports/
+│   ├── __init__.py
+│   ├── fonts.py
+│   ├── capital_gain_pdf.py
+│   ├── capital_gain_html.py
+│   ├── valuation_pdf.py
+│   └── valuation_html.py
+│
+├── scripts/
+│   ├── migrate_from_old.py
+│   ├── reingest_from_raw.py
+│   └── seed_dev_db.py
+│
+├── tests/
+│   ├── __init__.py
+│   ├── conftest.py
+│   ├── fixtures/
+│   │   ├── cams_sample.txt
+│   │   ├── kfin_sample.txt
+│   │   ├── bse_sample.csv
+│   │   └── amfi_nav_sample.txt
+│   ├── test_parse_date.py
+│   ├── test_ingest_cams.py
+│   ├── test_ingest_kfin.py
+│   ├── test_fifo.py
+│   ├── test_xirr.py
+│   ├── test_holdings_snapshot.py
+│   └── test_invariants.py
+│
+├── data/                      ← runtime, not committed
+│   ├── mfd.db
+│   ├── nav_snapshots/
+│   └── mail_attachments/
+│
+└── logs/                      ← runtime, not committed
+File-by-file: what goes in each
+Root
+File	Contents	Source
+app.py	~50 lines. Page config + st.navigation + sidebar render. No DB work, no queries, no init_db() call. Imports cache.status() only.	new
+config.py	PAGE_SIZE, LTCG_EXEMPTION = 125_000, LOOKBACK_DELAY_SECONDS = 1.5, TZ = ZoneInfo("Asia/Kolkata"), AMFI_TEXT_URL, NAV_HISTORY_URL, LTCG_THRESHOLD_DAYS = 365. No logic, no DB, no network.	new
+cache.py	cache_epoch() -> str, status() -> dict. Hash of (data_version(), nav_file_mtime, worker_last_success_ts). This is the only cache invalidation signal.	new
+.streamlit/config.toml	Theme, server port, client.showErrorDetails = false in prod	new
+.env.example	MFD_DB_PATH=, GMAIL_USER=, GMAIL_APP_PASSWORD=, ADMIN_EMAIL=	new
+.gitignore	data/, logs/, .env, .streamlit/secrets.toml, __pycache__/, *.db, *.db-wal, *.db-shm	new
+pyproject.toml	Dependencies pinned: streamlit, pandas, plotly, requests, fpdf2, pytest, responses (for HTTP test mocks). Optional [project.optional-dependencies] dev.	new
+README.md	What this is, how to run locally (streamlit run app.py), how to install the worker (systemctl), how to reingest (scripts/reingest_from_raw.py), where the DB is	new
+db/ — the only place that talks to SQLite
+File	Contents	Source
+paths.py	DB_PATH = Path(__file__).resolve().parent.parent / "data" / "mfd.db". NAV_DIR, MAIL_DIR, LOGS_DIR. ensure_dirs(). One absolute path, resolved from __file__, no cwd dependency.	new — this is the fix for the two-DB bug
+connection.py	get_conn() — sets PRAGMA journal_mode=WAL, busy_timeout=5000, synchronous=NORMAL, foreign_keys=ON on every connection. Calls run_migrations() once at import. get_shared_read_conn() if you want a persistent one. Nothing else in the app opens SQLite directly.	new
+migrations.py	SCHEMA_VERSION = 3, run_migrations() — creates schema_version, meta, admin_settings, then runs CREATE TABLE + ALTER TABLE per version step. Not CREATE TABLE IF NOT EXISTS — it checks schema_version and applies only the diffs.	new
+schema.sql	Raw DDL for the canonical schema: canonical_txn, nav_snapshot, holdings_snapshot, folio_client, dq_issues, bse_client_master, bse_scheme_master, bse_sip, monthly_brokerage, client_family, client_family_member, raw_* (audit tables), and the v_*_active views. The source of truth for "what tables exist" — migrations.py reads from it.	new
+ingest/ — raw file → canonical tables
+File	Contents	Source
+common.py	raw_num(s) -> float | None (strips ,/₹/spaces, NULL on failure). parse_date(s, fmt, label) -> date (explicit format, raises on failure with sample rows). IngestResult(inserted, updated, deleted, skipped, issues) dataclass. log_dq_issue(conn, kind, source, payload).	new
+cams.py	ingest_cams_txns(raw_df) -> IngestResult, ingest_cams_folio(raw_df), ingest_cams_brokerage(raw_df), ingest_cams_sip(raw_df), ingest_cams_aum(raw_df). Each: writes to raw_cams_* first (audit), then ON CONFLICT (rta, folio, product, txn_no) DO UPDATE into canonical_txn. Idempotent. Uses common.parse_date/common.raw_num.	port from old parsers, rewrite the upsert
+kfin.py	Same shape as cams.py. Unique key includes fmcode (the fix for the overwrite bug). ingest_kfin_txns, ingest_kfin_folio, ingest_kfin_brokerage, ingest_kfin_sip, ingest_kfin_aum.	port from old
+bse.py	ingest_bse_clients, ingest_bse_schemes, ingest_bse_sip. These tables are keyed on Channel_Partner_Code and client_code — idempotent upsert.	port from old
+amfi_nav.py	download_nav(date) -> Path, parse_nav_text(text) -> list[tuple], _save_atomic(path, text) (temp file + os.replace), ingest_nav_for_date(date) -> IngestResult, ingest_nav_range(d1, d2). Writes nav_snapshot(isin, date, nav, amc_name) idempotently. _parse_nav_text, _extract_nav_date_from_text, _looks_like_amfi_format copied verbatim from nav_service.py.	port from nav_service.py
+mailback.py	ingest_mailback_files(raw_dir) -> IngestResult — the ZIP-parse step that unpacks CAMS/KFin files and calls cams.ingest_cams_txns / kfin.ingest_kfin_txns. Nothing else.	port from cams_mailback_sync.py
+domain/ — pure business logic, no I/O beyond reads
+File	Contents	Source
+fifo.py	Lot dataclass, replay_folio_scheme(txn_df) -> (lots, events). Copy capital_gain.py verbatim. Handles FIFO, split, bonus if present. Pure function, takes a DataFrame, no DB.	copy from capital_gain.py
+xirr.py	compute_xirr_for_folio(folio, rta, product, current_value) -> dict, compute_xirr_debug(...). Copy xirr.py verbatim, but change the data source: it reads canonical_txn (via get_conn), not v_*_active.	copy + one-line change
+holdings.py	rebuild_snapshot() -> RebuildResult. Reads canonical_txn + nav_snapshot, groups by (client_code, folio, product), calls fifo.replay_folio_scheme, writes holdings_snapshot. Returns counts. This is the worker's core loop.	new — replaces the folio_nav_df enrichment mess
+clients.py	match_folio_to_client(folio, rta) -> MatchResult(client_code, method, confidence). PAN-first for adults, name+DOB for minors (primary_holder_pan IS NULL on the client side). rebuild_folio_client() -> RebuildResult. search_clients(query) — port from old.	port + rewrite the matching
+brokerage.py	load_brokerage_report(epoch) -> dict{merged, detail, manual_raw} — port the SQL from old load_brokerage_report, fix dayfirst=False, use the _amfi.get_amc() path. Also add_manual_brokerage, update_manual_brokerage (with the fixed UNIQUE(amc, month, year) index).	port from old
+capital_gain.py	compute_capital_gain(client_code, fy) -> detail_rows, totals. Wraps fifo.replay_folio_scheme over holdings_snapshot lot rows (not the rolled-up ones). Handles FY filtering, grandfathering warning flag.	new (adapted from old compute_capital_gain)
+nav_lookup.py	get_nav_for_date(isin, date) -> (nav, nav_date) | (None, None). Tries exact, then last business day, then last available ≤ date. get_previous_nav(isin, date). Reads nav_snapshot only.	port from nav_service.get_or_fetch_nav_for_date
+services/ — cross-cutting, still not UI
+File	Contents	Source
+worker_status.py	set_status(key, value) / get_status(key) — stored as JSON in admin_settings rows. Cross-process status, not in-memory dicts. Keys: worker:last_run, worker:bse_download, worker:sync, mail:last_send. Cached in get_status on cache_epoch().	new — replaces all _download_status / _sync_status / _email_status dicts
+mailback_sync.py	credentials_configured(), get_client_email(client_code), send_report_email(to, subject, html_body, pdf_bytes, pdf_filename, cc_emails) -> (ok, msg). Records status via worker_status.set_status('mail:last_send', ...). No module-level status dict.	port from old
+email_templates.py	generate_email_body(client_name, report_type, period_str). Copy verbatim from old generate_email_body.	copy
+dq.py	run_dq_checks() -> dict. Checks: unparseable dates, unresolved ISINs, folios with no client, negative open lots, NAV coverage %, folio_count Δ, AUM Δ > 20% per client. Writes to dq_issues. email_delta_report() — the nightly 10-line email.	new
+worker/ — the process that keeps data fresh
+File	Contents	Source
+run.py	main(): ingest_mailback_files → ingest_nav_for_date(today) → rebuild_snapshot() → rebuild_folio_client() → run_dq_checks() → bump_epoch() only if any step had inserted+updated+deleted > 0 → email_delta_report() if yesterday's run succeeded and today's has anomalies. Exits 0/1 with a structured log line. --dry-run, --from-raw, --force-rebuild flags.	new
+systemd/mfd-worker.service	ExecStart=/path/.venv/bin/python -m worker.run, Restart=on-failure, EnvironmentFile=.env	new
+systemd/mfd-worker.timer	OnCalendar=*-*-* 02:30:00 Asia/Kolkata, Persistent=true	new
+pages/ — one file per st.navigation page
+File	Contents	Source
+dashboard.py	Folio count, total AUM, NAV coverage, active SIP count, cache epoch footer, delta vs yesterday. Reads holdings_snapshot only.	new (logic from old dashboard)
+clients.py	Client search (domain.clients.search_clients), per-client holdings from holdings_snapshot, per-client XIRR batch.	port + rewrite data source
+transactions.py	Per-client, per-scheme txn list, running balance column. Reads canonical_txn (or holdings_snapshot lots for the running balance).	port
+capital_gain.py	FY selector, calls domain.capital_gain.compute_capital_gain, renders table + download buttons for reports.capital_gain_pdf / capital_gain_html.	port
+valuation.py	Valuation date picker, calls holdings_snapshot filtered + nav_lookup, renders table + download buttons.	port
+brokerage.py	AMC × month recon table from domain.brokerage.load_brokerage_report, manual entry form (with the fixed ON CONFLICT), variance / status column.	port
+family.py	Family CRUD + per-family folio list from domain.clients.match_folio_to_client. Same matching function as clients.py — no duplicate logic.	port + rewrite
+recon.py	AUM reconciliation, unresolved ISINs, DQ issues table, "unmatched folios" list with manual assignment button.	new
+admin.py	Cache status panel (cache.status()), "reingest from raw" button (calls scripts.reingest_from_raw), "force rebuild snapshot" button, "send test DQ email" button, schema version display, worker last-run timestamp.	new
+ui/ — shared Streamlit components
+File	Contents	Source
+sidebar.py	Renders the nav (which app.py configures via st.navigation), theme toggle, cache epoch + nav mtime footer. render_sidebar().	new
+client_selector.py	render_client_selector(key_prefix, exclude_minors=False) -> (client_code, row). Cached on cache_epoch().	port from old
+formatting.py	format_currency, format_aum, format_brokerage, format_inr, format_pct, format_units. No logic, just formatting.	port from old
+theme.py	THEME_WATCHER_JS, render_theme(), theme_plotly(fig, dark).	port from old theme_patch.py
+reports/ — pure renderers, no DB
+File	Contents	Source
+fonts.py	find_font_path() -> (regular, bold). Copy _find_font_path from old app.py. Also truncate_to_width(pdf, text, max_mm).	copy
+capital_gain_pdf.py	generate_capital_gain_pdf(client_name, pan, client_code, fy_str, detail_rows, total_buy, total_sale, total_gain) -> bytes | None. Copy the whole function verbatim from old app.py. It only takes args, no DB.	copy
+capital_gain_html.py	generate_capital_gain_html(...) -> str. Copy verbatim.	copy
+valuation_pdf.py	generate_valuation_pdf(...) -> bytes | None. Copy verbatim.	copy
+valuation_html.py	generate_valuation_html(...) -> str. Copy verbatim.	copy
+scripts/ — one-off and admin tools
+File	Contents	Source
+migrate_from_old.py	One-time: open old mfd_local.db (from the old project), read cams_wbr2_transaction / kfin_mfsd201_transaction / cams_wbr9_folio / kfin_mfsd211_folio / bse_*, write into new canonical_txn + nav_snapshot with source='migration:YYYY-MM-DD'. Prints counts. Only run if raw files are gone.	new
+reingest_from_raw.py	Reads raw_cams_* / raw_kfin_* tables, re-runs ingest_cams_txns / ingest_kfin_txns. Called by the Admin button after a parser fix. Idempotent.	new
+seed_dev_db.py	Inserts a handful of fake clients/folios/transactions so the UI renders on a fresh clone. For local dev only.	new
+tests/ — the guardrails
+File	Contents	Source
+conftest.py	tmp_db fixture (fresh DB in tmp_path), loaded_fixtures fixture (ingests the sample files once per session)	new
+fixtures/cams_sample.txt	One real CAMS file (anonymised — or a small synthetic one you keep updated when the format changes).	new
+fixtures/kfin_sample.txt	One KFin file.	new
+fixtures/bse_sample.csv	One BSE file.	new
+fixtures/amfi_nav_sample.txt	One AMFI file.	new
+test_parse_date.py	Tests common.parse_date on both formats. Raises on bad input — this is the test that will fail the day CAMS changes format.	new
+test_ingest_cams.py	Ingest the fixture twice → assert inserted then 0,0,0. Assert row count. Assert amount is REAL, date_iso is ISO. Assert the unique key rejects the duplicate.	new
+test_ingest_kfin.py	Same, plus: two schemes in the same folio/fund with the same txn_no both survive (the bug you found).	new
+test_fifo.py	Unit tests on replay_folio_scheme: buy-buy-sell, buy-sell-buy-sell, split, bonus, full redemption, partial redemption. Fixtures inline in the test.	port/adapt
+test_xirr.py	Known-answer tests: one purchase, one current value → known XIRR. Multiple buys → known XIRR.	new
+test_holdings_snapshot.py	Ingest fixture → rebuild_snapshot → assert per-folio sum(units_remaining) equals last txn's running balance. Assert sum(lot.invested) equals the FIFO cost. Assert no negative open lots.	new
+test_invariants.py	The live-data invariants: folio sums, no negative lots, no NULL nav for non-NULL ISIN, nav_based_aum sum equals aum_recon. These run in CI against the fixtures and in the worker against prod.	new
+The order to create them (walking skeleton)
+Do these first, in this order — one day each. Everything else can wait.
+
+text
+Day 1:  db/paths.py  → db/connection.py  → db/migrations.py  → db/schema.sql
+        config.py  → cache.py
+        .gitignore  → .env.example  → pyproject.toml
+
+Day 2:  ingest/common.py
+        ingest/cams.py       (canonical_txn only)
+        tests/fixtures/cams_sample.txt
+        tests/test_ingest_cams.py
+
+Day 3:  ingest/amfi_nav.py   (nav_snapshot only)
+        ingest/kfin.py       (canonical_txn only)
+        tests/test_ingest_kfin.py
+
+Day 4:  domain/fifo.py       (copy from capital_gain.py)
+        domain/holdings.py   (rebuild_snapshot)
+        tests/test_holdings_snapshot.py
+
+Day 5:  app.py               (30 lines)
+        ui/sidebar.py
+        pages/dashboard.py   (one metric: total AUM)
+
+Day 6:  worker/run.py        (the loop, no email yet)
+        worker/systemd/*
+After Day 6, the skeleton works end to end. Then Week 2 is domain (xirr.py, capital_gain.py, clients.py, brokerage.py), Week 3 is the remaining pages, Week 4 is DQ + email + admin.
+
+Three rules to enforce on every file
+No file outside db/ imports sqlite3. One connection factory.
+
+No @st.cache_data function takes _v, _get_conn, or a DataFrame. Every one takes _epoch: str as its first argument, and the caller passes cache_epoch().
+
+No date parsing outside ingest/common.py. Every other module reads date_iso (TEXT, ISO) and calls pd.to_datetime(col, errors='raise', format='%Y-%m-%d') if it needs a datetime.
+
+If a PR breaks one of those three, reject it. Those three rules are the difference between this app and the previous one.
+
