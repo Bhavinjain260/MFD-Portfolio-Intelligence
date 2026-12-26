@@ -1,0 +1,5 @@
+psycopg
+pandas
+openpyxl
+xlrd
+requests
