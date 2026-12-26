@@ -1,9 +1,9 @@
 """
 BSE StAR MF importer: client master, SIP (XSIP) and scheme master.
 
-    python import_bse.py client FILE
-    python import_bse.py sip FILE
-    python import_bse.py scheme FILE
+    python3 import_bse.py client FILE
+    python3 import_bse.py sip FILE
+    python3 import_bse.py scheme FILE
 
 Needs DATABASE_URL. Excel or delimited text. Uses import_cams.py from the same folder.
 """
@@ -50,6 +50,26 @@ CLIENT_ALIASES = [
     ('second_holder_mobile_declaration', 'second_holder_mobile_decl'),
     ('third_holder_email_declaration', 'third_holder_email_decl'),
     ('third_holder_mobile_declaration', 'third_holder_mobile_decl'),
+    # BSE file headers that don't match DB columns verbatim
+    ('cdsl_cltid', 'cdslcltid'),
+    ('nsdl_dpid', 'nsdldpid'),
+    ('nsdl_cltid', 'nsdlcltid'),
+    ('foreign_address1', 'foreign_address_1'),
+    ('foreign_address2', 'foreign_address_2'),
+    ('foreign_address3', 'foreign_address_3'),
+    ('foreign_city', 'foreign_address_city'),
+    ('foreign_pincode', 'foreign_address_pincode'),
+    ('foreign_state', 'foreign_address_state'),
+    ('foreign_country', 'foreign_address_country'),
+    ('foreign_resi_phone', 'foreign_address_resi_phone'),
+    ('foreign_resi_fax', 'foreign_address_fax'),
+    ('foreign_off_phone', 'foreign_address_off_phone'),
+    ('foreign_off_fax', 'foreign_address_off_fax'),
+    ('primary_holder_kra_exempt', 'primary_holder_kra_exempt_ref_no'),
+    ('second_holder_kra_exempt', 'second_holder_kra_exempt_ref_no'),
+    ('third_holder_kra_exempt', 'third_holder_kra_exempt_ref_no'),
+    ('nomination_auth_mode', 'nomination_authentication_mode'),
+    ('nomination_auth_date', 'nomination_authentication_date'),
 ]
 
 SIP_ALIASES = [

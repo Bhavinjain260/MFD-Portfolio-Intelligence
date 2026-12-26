@@ -122,6 +122,12 @@ def save_source(cur, table, key, columns, r, extra, seen):
             values[name] = number(text)
         else:
             values[name] = text
+    # CAMS writes "0" as a sentinel for "not a SIP-linked transaction"
+    # in wbr2.siptrxnno. Convert to NULL so the FK to cams_wbr49_sip holds.
+    if table == "cams_wbr2_transaction":
+        v = values.get("siptrxnno")
+        if v is not None and str(v).strip() in ("", "0"):
+            values["siptrxnno"] = None
     # Same key twice in one file with different data: report it, do not overwrite.
     row_key = (table, tuple(values[k] for k in key))
     data = {n: v for n, v in values.items() if n not in ("upload_batch", "folio_id")}

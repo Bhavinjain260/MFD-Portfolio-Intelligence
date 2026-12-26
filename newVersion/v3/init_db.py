@@ -1103,6 +1103,38 @@ ALTER TABLE bse_scheme_master ALTER COLUMN exit_load TYPE TEXT;
 ALTER TABLE kfin_mfsd205_brokerage ADD COLUMN IF NOT EXISTS folio_id BIGINT REFERENCES folios;
 """
 
+# Enforce wbr2.siptrxnno → wbr49.auto_trno (composite with folio_no).
+# The FK is added as NOT VALID so existing rows aren't checked — that lets
+# init_db.py run safely against a DB that still has sentinel 0s. VALIDATE
+# runs right after; if orphans exist it fails gracefully and leaves the
+# constraint NOT VALID for a manual migration to clean up.
+#   prerequisite: import_cams.py must convert SIPTRXNNO '0'/blank → NULL
+#   otherwise new wbr2 inserts will fail the FK.
+FKS = """
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'cams_wbr2_sip_fkey') THEN
+    ALTER TABLE cams_wbr2_transaction
+      ADD CONSTRAINT cams_wbr2_sip_fkey
+      FOREIGN KEY (siptrxnno, folio_no)
+      REFERENCES cams_wbr49_sip (auto_trno, folio_no)
+      NOT VALID;
+  END IF;
+END $$;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_constraint
+             WHERE conname = 'cams_wbr2_sip_fkey' AND NOT convalidated) THEN
+    BEGIN
+      ALTER TABLE cams_wbr2_transaction VALIDATE CONSTRAINT cams_wbr2_sip_fkey;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE NOTICE 'cams_wbr2_sip_fkey left NOT VALID — existing orphans. Run the migration.';
+    END;
+  END IF;
+END $$;
+"""
+
 INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_bsm_scheme_code ON bse_scheme_master(scheme_code);
 CREATE INDEX IF NOT EXISTS idx_bsm_rta_scheme_code ON bse_scheme_master(rta_scheme_code);
@@ -1137,13 +1169,24 @@ CREATE INDEX IF NOT EXISTS idx_nav_options_scheme ON nav_options(scheme_code);
 CREATE INDEX IF NOT EXISTS idx_nav_options_plan ON nav_options(plan);
 CREATE INDEX IF NOT EXISTS idx_nav_history_date ON nav_history(nav_date);
 CREATE INDEX IF NOT EXISTS idx_nav_history_option ON nav_history(nav_option_id);
+
+-- Logical cross-source BSE SIP references. Not FK-enforced: non-BSE SIPs
+-- (AMC-direct) have these columns NULL/blank so a full FK would fail on insert.
+CREATE INDEX IF NOT EXISTS idx_cams_txn_request_ref ON cams_wbr2_transaction (request_ref_no)
+    WHERE request_ref_no IS NOT NULL AND request_ref_no <> '';
+CREATE INDEX IF NOT EXISTS idx_cams_sip_request_ref ON cams_wbr49_sip (request_ref_no)
+    WHERE request_ref_no IS NOT NULL AND request_ref_no <> '';
+CREATE INDEX IF NOT EXISTS idx_kfin_txn_sipregslno  ON kfin_mfsd201_transaction (sipregslno)
+    WHERE sipregslno IS NOT NULL AND sipregslno <> '';
+CREATE INDEX IF NOT EXISTS idx_kfin_sip_regslno     ON kfin_mfsd243_sip (reg_slno)
+    WHERE reg_slno IS NOT NULL AND reg_slno <> '';
 """
 
 
 def init_db(url: str | None = None) -> None:
     with psycopg.connect(url or os.environ["DATABASE_URL"]) as conn:
         for block in (BSE_TABLES, CAMS_TABLES, KARVY_TABLES, NAV_TABLES,
-                      CONFIG_TABLES, CORE_TABLES, LINKS, INDEXES):
+                      CONFIG_TABLES, CORE_TABLES, LINKS, FKS, INDEXES):
             conn.execute(block)
 
 
