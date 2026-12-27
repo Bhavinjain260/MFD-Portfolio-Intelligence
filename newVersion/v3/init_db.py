@@ -1093,6 +1093,31 @@ CREATE TABLE IF NOT EXISTS nav (scheme_id BIGINT REFERENCES schemes, nav_date DA
   nav NUMERIC(20,4) NOT NULL, PRIMARY KEY (scheme_id, nav_date));
 """
 
+# Read layer: one open holding per folio and scheme, valued at the latest
+# per-scheme NAV. bal aggregates transactions first, so the LATERAL nav
+# lookup runs once per holding, not once per transaction row.
+# nav/value are NULL until import_nav.py has filled the nav table.
+VIEWS = """
+CREATE OR REPLACE VIEW holdings AS
+WITH bal AS (
+    SELECT folio_id, scheme_id,
+           SUM(CASE WHEN txn_type ~ '^(R|SO|TO)' THEN -units ELSE units END) AS units
+    FROM transactions
+    GROUP BY folio_id, scheme_id
+    HAVING ABS(SUM(CASE WHEN txn_type ~ '^(R|SO|TO)' THEN -units ELSE units END)) > 0.001
+)
+SELECT f.client_id, f.folio_id, f.rta, f.folio_no, s.scheme_id, s.name,
+       b.units, n.nav, n.nav_date, ROUND(b.units * n.nav, 2) AS value
+FROM bal b
+JOIN folios f ON f.folio_id = b.folio_id
+JOIN schemes s ON s.scheme_id = b.scheme_id
+LEFT JOIN LATERAL (
+    SELECT nav, nav_date FROM nav
+    WHERE nav.scheme_id = b.scheme_id
+    ORDER BY nav_date DESC LIMIT 1
+) n ON true;
+"""
+
 # Links added to source tables. Works on an existing database too.
 LINKS = """
 ALTER TABLE cams_wbr4_aum ADD COLUMN IF NOT EXISTS folio_id BIGINT REFERENCES folios;
@@ -1194,7 +1219,7 @@ CREATE INDEX IF NOT EXISTS idx_kfin_sip_regslno     ON kfin_mfsd243_sip (reg_sln
 def init_db(url: str | None = None) -> None:
     with psycopg.connect(url or os.environ["DATABASE_URL"]) as conn:
         for block in (BSE_TABLES, CAMS_TABLES, KARVY_TABLES, NAV_TABLES,
-                      CONFIG_TABLES, CORE_TABLES, LINKS, FKS, INDEXES):
+                      CONFIG_TABLES, CORE_TABLES, VIEWS, LINKS, FKS, INDEXES):
             conn.execute(block)
 
 
