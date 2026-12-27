@@ -36,3 +36,16 @@ python3 import_kfin.py  mfsd205 /path/to/kfin_brokerage.csv
 
 # 4. Verify — all orphans should be 0
 psql mfd -c "SELECT ..."   # your check-2 query
+
+
+# File path
+python3 import_nav.py /path/to/NAVAll.txt
+
+# Or a saved history file
+python3 import_nav.py /path/to/nav_2026-12-24.txt
+
+# YYYY-MM-DD → fetch from AMFI for that date
+python3 import_nav.py 2026-12-24
+
+# No args → fetch today's live file
+python3 import_nav.py

@@ -1169,6 +1169,14 @@ CREATE INDEX IF NOT EXISTS idx_nav_options_scheme ON nav_options(scheme_code);
 CREATE INDEX IF NOT EXISTS idx_nav_options_plan ON nav_options(plan);
 CREATE INDEX IF NOT EXISTS idx_nav_history_date ON nav_history(nav_date);
 CREATE INDEX IF NOT EXISTS idx_nav_history_option ON nav_history(nav_option_id);
+-- Fast ISIN -> nav_option_id (start of the walk-back)
+CREATE INDEX IF NOT EXISTS idx_nav_options_isin_payout
+    ON nav_options (isin_payout) WHERE isin_payout IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_nav_options_isin_reinvest
+    ON nav_options (isin_reinvest) WHERE isin_reinvest IS NOT NULL;
+-- Fast per-option latest nav_date lookup (ORDER BY nav_date DESC LIMIT 1)
+CREATE INDEX IF NOT EXISTS idx_nav_history_option_date_desc
+    ON nav_history (nav_option_id, nav_date DESC);
 
 -- Logical cross-source BSE SIP references. Not FK-enforced: non-BSE SIPs
 -- (AMC-direct) have these columns NULL/blank so a full FK would fail on insert.

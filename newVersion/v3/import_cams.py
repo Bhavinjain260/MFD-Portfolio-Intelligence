@@ -32,7 +32,11 @@ def norm_folio(v) -> str:
 
 
 def norm_name(v) -> str:
-    return clean(re.sub(r"[^A-Za-z0-9 ]", " ", str(v or "")))
+    s = clean(re.sub(r"[^A-Za-z0-9 ]", " ", str(v or "")))
+    # KFin and some BSE files append "REP BY <guardian>" to a minor's name.
+    # Drop it so the same minor gets one client_key regardless of convention.
+    s = re.sub(r"\bREP\s+BY\b.*$", "", s).strip()
+    return s
 
 
 def pick_delimiter(line, quote, order="\t,;|"):
