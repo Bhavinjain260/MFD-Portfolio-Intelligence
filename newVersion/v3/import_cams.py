@@ -35,6 +35,21 @@ def norm_name(v) -> str:
     return clean(re.sub(r"[^A-Za-z0-9 ]", " ", str(v or "")))
 
 
+def pick_delimiter(line, quote, order="\t,;|"):
+    """Pick the delimiter by count outside quoted fields.
+    Ties are broken in the original preference order (tab > , > ; > |)."""
+    counts = {}
+    for cand in order:
+        n, in_q = 0, False
+        for ch in line:
+            if ch == quote:
+                in_q = not in_q
+            elif ch == cand and not in_q:
+                n += 1
+        counts[cand] = n
+    return max(order, key=lambda c: counts[c])
+
+
 def read_rows(path):
     raw = open(path, "rb").read()
     encoding = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
@@ -43,8 +58,8 @@ def read_rows(path):
     except UnicodeDecodeError:
         text = raw.decode("latin-1")
     first = text.lstrip().split("\n", 1)[0]
-    sep = max("\t,;|", key=first.count)
     quote = "'" if first.startswith("'") else '"'
+    sep = pick_delimiter(first, quote)
     rows = [r for r in csv.reader(io.StringIO(text.lstrip(), newline=""), delimiter=sep, quotechar=quote)
             if any(c.strip() for c in r)]
     head = [re.sub(r"[^A-Z0-9]+", "_", h.strip().upper()).strip("_") for h in rows[0]]
@@ -66,7 +81,10 @@ def number(v):
 
 
 def cams_date(v):
-    return datetime.strptime(v.split()[0], "%m/%d/%Y").date()
+    s = (v or "").strip()
+    if not s:
+        raise ValueError("missing date")
+    return datetime.strptime(s.split()[0], "%m/%d/%Y").date()
 
 
 def client_id(cur, pan, guard_pan, name):
@@ -112,6 +130,7 @@ def table_columns(cur, table):
 
 def save_source(cur, table, key, columns, r, extra, seen):
     """Upsert one file row, all fields, into its cams_* table."""
+    kinds = dict(columns)
     values = {}
     for name, kind in columns:
         if name in extra:
@@ -122,11 +141,16 @@ def save_source(cur, table, key, columns, r, extra, seen):
             values[name] = number(text)
         else:
             values[name] = text
+    # Postgres treats NULL as distinct in unique constraints, so a NULL in any
+    # key column bypasses ON CONFLICT and inserts a duplicate on re-import.
+    for k in key:
+        if k in values and values[k] is None:
+            values[k] = 0 if kinds.get(k) in ("numeric", "integer") else ""
     # CAMS writes "0" as a sentinel for "not a SIP-linked transaction"
     # in wbr2.siptrxnno. Convert to NULL so the FK to cams_wbr49_sip holds.
     if table == "cams_wbr2_transaction":
         v = values.get("siptrxnno")
-        if v is not None and str(v).strip() in ("", "0"):
+        if v is not None and str(v).strip().upper() in ("", "0", "NA", "N/A", "-"):
             values["siptrxnno"] = None
     # Same key twice in one file with different data: report it, do not overwrite.
     row_key = (table, tuple(values[k] for k in key))
@@ -236,6 +260,97 @@ def link_all(cur):
           ON k.rta_scheme_code = b.rta_scheme_code
         WHERE s.source = 'BSE' AND s.regn_no = b.xsip_regn_no AND s.scheme_id IS NULL""")
 
+    # A BSE-registered SIP carries the same XSIP Regn No on the AMC side:
+    # cams_wbr49_sip.request_ref_no and kfin_mfsd243_sip.reg_slno.
+    # Propagate links across all three sips rows so whichever side resolved
+    # client_id / folio_id / scheme_id first fills the others. Each query is
+    # guarded with HAVING COUNT(*) = 1 so an ambiguous reference (same value
+    # on multiple rows on the opposite side) is skipped, not mis-joined.
+
+    # CAMS sips <- BSE sips
+    cur.execute("""UPDATE sips s SET
+          client_id = COALESCE(s.client_id, m.client_id),
+          folio_id  = COALESCE(s.folio_id,  m.folio_id),
+          scheme_id = COALESCE(s.scheme_id, m.scheme_id)
+        FROM (SELECT cs.source AS src, c.auto_trno,
+                     MAX(bs.client_id) AS client_id,
+                     MAX(bs.folio_id)  AS folio_id,
+                     MAX(bs.scheme_id) AS scheme_id
+              FROM cams_wbr49_sip c
+              JOIN sips cs ON cs.source = 'CAMS:' || UPPER(TRIM(c.amc_code))
+                          AND cs.regn_no = c.auto_trno
+              JOIN bse_sip b ON b.xsip_regn_no = c.request_ref_no
+              JOIN sips bs ON bs.source = 'BSE' AND bs.regn_no = b.xsip_regn_no
+              WHERE COALESCE(c.request_ref_no, '') <> ''
+                AND COALESCE(b.xsip_regn_no, '') <> ''
+              GROUP BY cs.source, c.auto_trno
+              HAVING COUNT(*) = 1) m
+        WHERE s.source = m.src AND s.regn_no = m.auto_trno
+          AND (s.client_id IS NULL OR s.folio_id IS NULL OR s.scheme_id IS NULL)""")
+
+    # BSE sips <- CAMS sips
+    cur.execute("""UPDATE sips s SET
+          client_id = COALESCE(s.client_id, m.client_id),
+          folio_id  = COALESCE(s.folio_id,  m.folio_id),
+          scheme_id = COALESCE(s.scheme_id, m.scheme_id)
+        FROM (SELECT bs.source AS src, bs.regn_no,
+                     MAX(cs.client_id) AS client_id,
+                     MAX(cs.folio_id)  AS folio_id,
+                     MAX(cs.scheme_id) AS scheme_id
+              FROM bse_sip b
+              JOIN sips bs ON bs.source = 'BSE' AND bs.regn_no = b.xsip_regn_no
+              JOIN cams_wbr49_sip c ON c.request_ref_no = b.xsip_regn_no
+              JOIN sips cs ON cs.source = 'CAMS:' || UPPER(TRIM(c.amc_code))
+                          AND cs.regn_no = c.auto_trno
+              WHERE COALESCE(c.request_ref_no, '') <> ''
+                AND COALESCE(b.xsip_regn_no, '') <> ''
+              GROUP BY bs.source, bs.regn_no
+              HAVING COUNT(*) = 1) m
+        WHERE s.source = m.src AND s.regn_no = m.regn_no
+          AND (s.client_id IS NULL OR s.folio_id IS NULL OR s.scheme_id IS NULL)""")
+
+    # KFin sips <- BSE sips
+    cur.execute("""UPDATE sips s SET
+          client_id = COALESCE(s.client_id, m.client_id),
+          folio_id  = COALESCE(s.folio_id,  m.folio_id),
+          scheme_id = COALESCE(s.scheme_id, m.scheme_id)
+        FROM (SELECT ks.source AS src, k.reg_slno,
+                     MAX(bs.client_id) AS client_id,
+                     MAX(bs.folio_id)  AS folio_id,
+                     MAX(bs.scheme_id) AS scheme_id
+              FROM kfin_mfsd243_sip k
+              JOIN sips ks ON ks.source = 'KFIN:' || UPPER(TRIM(k.fund_code))
+                          AND ks.regn_no = k.reg_slno
+              JOIN bse_sip b ON b.xsip_regn_no = k.reg_slno
+              JOIN sips bs ON bs.source = 'BSE' AND bs.regn_no = b.xsip_regn_no
+              WHERE COALESCE(k.reg_slno, '') <> ''
+                AND COALESCE(b.xsip_regn_no, '') <> ''
+              GROUP BY ks.source, k.reg_slno
+              HAVING COUNT(*) = 1) m
+        WHERE s.source = m.src AND s.regn_no = m.reg_slno
+          AND (s.client_id IS NULL OR s.folio_id IS NULL OR s.scheme_id IS NULL)""")
+
+    # BSE sips <- KFin sips
+    cur.execute("""UPDATE sips s SET
+          client_id = COALESCE(s.client_id, m.client_id),
+          folio_id  = COALESCE(s.folio_id,  m.folio_id),
+          scheme_id = COALESCE(s.scheme_id, m.scheme_id)
+        FROM (SELECT bs.source AS src, bs.regn_no,
+                     MAX(ks.client_id) AS client_id,
+                     MAX(ks.folio_id)  AS folio_id,
+                     MAX(ks.scheme_id) AS scheme_id
+              FROM bse_sip b
+              JOIN sips bs ON bs.source = 'BSE' AND bs.regn_no = b.xsip_regn_no
+              JOIN kfin_mfsd243_sip k ON k.reg_slno = b.xsip_regn_no
+              JOIN sips ks ON ks.source = 'KFIN:' || UPPER(TRIM(k.fund_code))
+                          AND ks.regn_no = k.reg_slno
+              WHERE COALESCE(k.reg_slno, '') <> ''
+                AND COALESCE(b.xsip_regn_no, '') <> ''
+              GROUP BY bs.source, bs.regn_no
+              HAVING COUNT(*) = 1) m
+        WHERE s.source = m.src AND s.regn_no = m.regn_no
+          AND (s.client_id IS NULL OR s.folio_id IS NULL OR s.scheme_id IS NULL)""")
+
 
 def run(report, path, url=None, reports=REPORTS, rename=None, reader=read_rows):
     load, required, table, key = reports[report]
@@ -260,7 +375,8 @@ def run(report, path, url=None, reports=REPORTS, rename=None, reader=read_rows):
                     extra = load(cur, r, seen) or {}
                     extra["upload_batch"] = str(import_id)
                     save_source(cur, table, key, columns, r, extra, seen)
-            except (ValueError, IndexError, InvalidOperation, psycopg.DataError) as e:
+            except (ValueError, IndexError, InvalidOperation,
+                    psycopg.DataError, psycopg.IntegrityError) as e:
                 errors.append(f"row {line}: {e}")
                 cur.execute("""INSERT INTO import_errors (import_id, line_no, error, data)
                     VALUES (%s,%s,%s,%s)""", (import_id, line, str(e), Jsonb(r)))

@@ -17,8 +17,8 @@ import re
 import sys
 from datetime import datetime
 
-from import_cams import (clean, client_id, folio_id, norm_folio, norm_name, number, run,
-                         save_transaction)
+from import_cams import (clean, client_id, folio_id, norm_folio, norm_name, number,
+                         pick_delimiter, run, save_transaction)
 
 
 def read_rows(path):
@@ -39,8 +39,8 @@ def read_rows(path):
             text = raw.decode("latin-1")
 
     first = text.lstrip().split("\n", 1)[0]
-    sep = max(",;|~\t", key=first.count)
     quote = "'" if first.startswith("'") else '"'
+    sep = pick_delimiter(first, quote, ",;|~\t")
 
     rows = [
         r for r in csv.reader(io.StringIO(text.lstrip(), newline=""), delimiter=sep, quotechar=quote)

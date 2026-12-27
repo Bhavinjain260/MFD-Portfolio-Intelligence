@@ -56,6 +56,12 @@ def import_nav(path=None, url=None):
     rows = list(parse(text))
     if not rows:
         raise SystemExit("No NAV rows found. Is this the AMFI NAV file?")
+    # Short (6-column) rows carry scheme-level NAVs; when the same scheme+date
+    # also appears as an 8-column plan-level row, the NAV would be stored twice
+    # under two different nav_options rows. Drop the scheme-level copy.
+    plan_dates = {(code, date) for code, _, _, _, plan, _, _, date in rows
+                  if plan != "Unknown"}
+    rows = [r for r in rows if r[4] != "Unknown" or (r[0], r[7]) not in plan_dates]
     with psycopg.connect(url or os.environ["DATABASE_URL"]) as conn, conn.cursor() as cur:
         for code, isins, name, house, plan, option, nav, date in rows:
             cur.execute("""INSERT INTO nav_schemes (scheme_code, scheme_name, fund_house)

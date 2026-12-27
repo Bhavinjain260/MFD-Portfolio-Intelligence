@@ -9,3 +9,28 @@ python3 import_cams.py wbr9 FILE     # then wbr2, wbr49, wbr77, wbr4
 python3 import_kfin.py mfsd211 FILE  # then mfsd201, mfsd243, mfsd205, mfsd203
 
 python3 import_nav.py                # downloads today's NAV
+
+
+
+# 1. Set the connection
+export DATABASE_URL="postgresql://$(whoami)@localhost/mfd"
+
+# 2. First-time / new batch: masters
+python3 import_bse.py   client /path/to/client_master.xlsx
+python3 import_bse.py   scheme /path/to/scheme_master.xlsx   # populates scheme_codes → fills scheme_id
+python3 import_cams.py  wbr9   /path/to/cams_folio_master.csv
+python3 import_kfin.py  mfsd211 /path/to/kfin_folio_master.csv
+
+# 3. Then transactions / SIP / AUM / brokerage — any order
+python3 import_cams.py  wbr2   /path/to/cams_txn.csv
+python3 import_cams.py  wbr49  /path/to/cams_sip.csv
+python3 import_cams.py  wbr4   /path/to/cams_aum.csv
+python3 import_cams.py  wbr77  /path/to/cams_brokerage.csv
+python3 import_bse.py   sip    /path/to/bse_sip.xlsx
+python3 import_kfin.py  mfsd201 /path/to/kfin_txn.csv
+python3 import_kfin.py  mfsd243 /path/to/kfin_sip.csv
+python3 import_kfin.py  mfsd203 /path/to/kfin_aum.csv
+python3 import_kfin.py  mfsd205 /path/to/kfin_brokerage.csv
+
+# 4. Verify — all orphans should be 0
+psql mfd -c "SELECT ..."   # your check-2 query

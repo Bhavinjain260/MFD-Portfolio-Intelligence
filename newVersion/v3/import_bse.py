@@ -142,14 +142,25 @@ def norm_header(h) -> str:
     return re.sub(r"[^A-Z0-9]+", "_", str(h).upper()).strip("_")
 
 
+def _excel_cell(v):
+    """Excel numeric cells come back as floats ("12345.0"); recover the integer form."""
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    if isinstance(v, int):
+        return str(v)
+    return str(v).strip()
+
+
 def read_bse(path):
     if not path.lower().endswith((".xlsx", ".xls")):
         yield from read_rows(path)
         return
-    df = pd.read_excel(path, dtype=str).fillna("")
+    df = pd.read_excel(path, dtype=object).fillna("")
     head = [norm_header(h) for h in df.columns]
     for values in df.itertuples(index=False, name=None):
-        yield True, dict(zip(head, (str(v).strip() for v in values)))
+        yield True, dict(zip(head, (_excel_cell(v) for v in values)))
 
 
 def take(r, target, choices):
@@ -229,7 +240,7 @@ def load_scheme(cur, r, seen):
         raise ValueError("missing scheme code")
     isin, code = clean(r.get("ISIN")), clean(r.get("CHANNEL_PARTNER_CODE"))
     if not isin:
-        return
+        raise ValueError("missing ISIN")
     cur.execute("""INSERT INTO schemes (isin, name) VALUES (%s,%s)
         ON CONFLICT (isin) DO UPDATE SET name=EXCLUDED.name RETURNING scheme_id""",
         (isin, r.get("SCHEME_NAME")))
