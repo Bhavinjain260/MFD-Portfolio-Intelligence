@@ -11,6 +11,8 @@ python3 import_kfin.py mfsd211 FILE  # then mfsd201, mfsd243, mfsd205, mfsd203
 python3 import_nav.py                # downloads today's NAV
 
 
+source .venv/bin/activate
+
 
 # 1. Set the connection
 export DATABASE_URL="postgresql://$(whoami)@localhost/mfd"

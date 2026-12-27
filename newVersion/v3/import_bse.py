@@ -163,6 +163,29 @@ def read_bse(path):
         yield True, dict(zip(head, (_excel_cell(v) for v in values)))
 
 
+_DIRECT_RE = re.compile(r"\bDIRECT\b")
+
+
+def scheme_reader(path):
+    """Yield only regular-plan scheme rows — skip every Direct Plan row.
+
+    Exclusion (not inclusion): schemes like 'FIXED TERM PLAN ...' are regular
+    plans whose SCHEME_NAME doesn't say 'REGULAR'. Only rows explicitly
+    marked direct (in SCHEME_PLAN or SCHEME_NAME) are dropped.
+    The -I / -L / -L1 / -L1-I variants are REGULAR plans and are kept.
+    """
+    skipped = 0
+    for ok, r in read_bse(path):
+        plan = (r.get("SCHEME_PLAN") or "").strip().upper()
+        name = (r.get("SCHEME_NAME") or "").strip().upper()
+        if _DIRECT_RE.search(plan) or _DIRECT_RE.search(name):
+            skipped += 1
+            continue
+        yield ok, r
+    if skipped:
+        print(f"scheme_reader: skipped {skipped} Direct Plan rows")
+
+
 def take(r, target, choices):
     """Copy the first header found in choices to the target column name."""
     if target not in r:
@@ -265,7 +288,8 @@ def import_bse(report, path, url=None):
     import psycopg
     with psycopg.connect(url or os.environ["DATABASE_URL"]) as conn, conn.cursor() as cur:
         columns = {name for name, _ in table_columns(cur, REPORTS[report][2])}
-    return run(report, path, url, reports=REPORTS, rename=renamer(columns), reader=read_bse)
+    reader = scheme_reader if report == "scheme" else read_bse
+    return run(report, path, url, reports=REPORTS, rename=renamer(columns), reader=reader)
 
 
 if __name__ == "__main__":

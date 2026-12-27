@@ -252,12 +252,25 @@ def link_all(cur):
                AND f.folio_no = TRIM(SPLIT_PART(UPPER(b.folio_no), '/', 1))
               GROUP BY b.xsip_regn_no HAVING COUNT(*) = 1) m
         WHERE s.source = 'BSE' AND s.regn_no = m.xsip_regn_no AND s.folio_id IS NULL""")
+    # rta_scheme_code is per-AMC (three AMCs all use '02'), so join on
+    # (rta_scheme_code, scheme_name) instead. The -I / -L / -L1 variants
+    # share ISIN with the base, so they collapse to one scheme_id per name.
+    # rta_scheme_code alone is not unique (three AMCs use '02', four use
+    # 'MSGP'), and scheme_name can differ between the SIP file and the
+    # master only by spacing/punctuation (FLEXICAP vs FLEXI CAP). Strip
+    # everything except alphanumerics so both sides compare on the same
+    # token set; the HAVING guard still rejects ambiguous groups.
     cur.execute("""UPDATE sips s SET scheme_id = k.scheme_id
         FROM bse_sip b
-        JOIN (SELECT m.rta_scheme_code, MIN(x.scheme_id) AS scheme_id
+        JOIN (SELECT m.rta_scheme_code,
+                     UPPER(REGEXP_REPLACE(m.scheme_name, '[^A-Za-z0-9]+', '', 'g')) AS norm_name,
+                     MIN(x.scheme_id) AS scheme_id
               FROM bse_scheme_master m JOIN schemes x ON x.isin = UPPER(TRIM(m.isin))
-              GROUP BY m.rta_scheme_code HAVING COUNT(DISTINCT x.scheme_id) = 1) k
+              GROUP BY m.rta_scheme_code,
+                       UPPER(REGEXP_REPLACE(m.scheme_name, '[^A-Za-z0-9]+', '', 'g'))
+              HAVING COUNT(DISTINCT x.scheme_id) = 1) k
           ON k.rta_scheme_code = b.rta_scheme_code
+         AND k.norm_name = UPPER(REGEXP_REPLACE(b.scheme_name, '[^A-Za-z0-9]+', '', 'g'))
         WHERE s.source = 'BSE' AND s.regn_no = b.xsip_regn_no AND s.scheme_id IS NULL""")
 
     # A BSE-registered SIP carries the same XSIP Regn No on the AMC side:
