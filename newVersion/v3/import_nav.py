@@ -81,15 +81,16 @@ def _looks_like_amfi_format(text: str) -> bool:
 # ══════════════════════════════════════════════════════════════
 def parse(text):
     """
-    Parse AMFI NAV text (6-col live or 8-col plan-level).
+    Parse AMFI NAV text (live or history), columns read from header.
 
     Yields (scheme_code, isins, scheme_name, fund_house, category,
             plan, option, nav, date) per Regular-Plan row.
     """
     house = "Unknown"
     category = ""
+    cols, n = None, 0
     for line in text.splitlines():
-        line = line.strip()
+        line = line.strip().lstrip("\ufeff")
         if not line:
             continue
         if ";" not in line:
@@ -99,20 +100,37 @@ def parse(text):
                 category = line
             continue
         p = [x.strip() for x in line.split(";")]
-        if len(p) < 6 or not p[0].isdigit():
+        if p[0].lower() == "scheme code":
+            cols, n = {}, len(p)
+            for i, h in enumerate(p):
+                h = h.lower()
+                if h.startswith("scheme name"): cols["name"] = i
+                elif h.startswith("plan"): cols["plan"] = i
+                elif h.startswith("option"): cols["option"] = i
+                elif "reinvest" in h: cols["isin_r"] = i
+                elif h.startswith("isin"): cols["isin_p"] = i
+                elif h.startswith("net asset value"): cols["nav"] = i
+                elif h == "date": cols["date"] = i
             continue
-        plan, option = (p[4], p[5]) if len(p) >= 8 else ("Unknown", "Unknown")
-        if len(p) >= 8 and plan.lower() != "regular plan":
+        if not cols or len(p) != n or not p[0].isdigit():
+            continue
+        plan = p[cols["plan"]] if "plan" in cols else "Unknown"
+        option = p[cols["option"]] if "option" in cols else "Unknown"
+        # Skip only explicit Direct Plan rows. Keep Regular Plan AND
+        # blank-plan rows — AMFI sometimes leaves the plan field empty
+        # (e.g. older Motilal Oswal schemes), but they're still regular.
+        if "plan" in cols and plan.lower().startswith("direct"):
             continue
         try:
-            nav = Decimal(p[-2])
-            date = datetime.strptime(p[-1], "%d-%b-%Y").date()
+            nav = Decimal(p[cols["nav"]])
+            date = datetime.strptime(p[cols["date"]], "%d-%b-%Y").date()
         except (InvalidOperation, ValueError):
             continue
         if not nav.is_finite() or nav <= 0:
             continue
-        isins = [i.upper() if i not in ("", "-") else None for i in p[1:3]]
-        yield int(p[0]), isins, p[3], house, category, plan, option, nav, date
+        isins = [i.upper() if i not in ("", "-") else None
+                 for i in (p[cols["isin_p"]], p[cols["isin_r"]])]
+        yield int(p[0]), isins, p[cols["name"]], house, category, plan, option, nav, date
 
 
 # ══════════════════════════════════════════════════════════════
@@ -162,7 +180,7 @@ def _save_snapshot(text: str, date_iso: str, source: str) -> str:
 def _ingest_nav_text(text: str, source: str) -> int:
     rows = list(parse(text))
     if not rows:
-        raise SystemExit(f"No NAV rows in {source}")
+        raise ValueError(f"No NAV rows in {source}")
     plan_dates = {(r[0], r[8]) for r in rows if r[5] != "Unknown"}
     rows = [r for r in rows if r[5] != "Unknown" or (r[0], r[8]) not in plan_dates]
 
@@ -250,7 +268,6 @@ def _fetch_history(date_iso: str, timeout: int = 30) -> dict:
             f"blocked_or_invalid_response for {date_iso}: "
             f"status={r.status_code} snippet={snippet!r}")
 
-    text = _normalize_history_text(text)
     actual = _file_date_from_text(text)
     if actual is None:
         snippet = text.strip()[:200].replace("\n", " ")
