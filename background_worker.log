@@ -21114,3 +21114,133 @@ requests.exceptions.HTTPError: 500 Server Error: Internal Server Error for url: 
 2026-12-26 15:00:23,649 [INFO] [cron] background_worker | ======================================================================
 2026-12-26 15:00:23,651 [INFO] [cron] background_worker | [WORKER] data_version bumped
 ──── worker end   2026-12-26 15:00:24 IST (exit=0) ────
+──── worker start 2026-12-27 11:00:01 IST ────
+2026-12-27 11:00:03,811 [INFO] [cron] background_worker | ======================================================================
+2026-12-27 11:00:03,811 [INFO] [cron] background_worker | BACKGROUND WORKER RUN  @ 2026-12-27T11:00:03  (trigger=cron, pid=10106)
+2026-12-27 11:00:03,811 [INFO] [cron] background_worker | ======================================================================
+2026-12-27 11:00:05,371 [INFO] [cron] background_worker | [MAILBACK] Starting
+2026-12-27 11:00:07,816 [INFO] [cron] mailback_sync | [IMAP] Connected
+2026-12-27 11:00:08,330 [INFO] [cron] mailback_sync | [CAMS] Found 28 unread mailback emails
+2026-12-27 11:00:08,904 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 11:00:09,357 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 11:00:09,742 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: NFO Brokerage Rate : New Fund Offer JioBlackRock Life Cycle Fund
+ 2056
+2026-12-27 11:00:10,198 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 11:00:11,113 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: NFO Brokerage Rate : New Fund Offer JioBlackRock Life Cycle Fund
+ 2056
+2026-12-27 11:00:11,620 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details 
+2026-12-27 11:00:12,122 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 11:00:12,741 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 11:00:13,143 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: CAMS Mailback Receipt
+2026-12-27 11:00:13,554 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: CAMS Mailback Receipt
+2026-12-27 11:00:13,963 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: CAMS Mailback Receipt
+2026-12-27 11:00:14,377 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: CAMS Mailback Receipt
+2026-12-27 11:00:14,801 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: CAMS Mailback Receipt
+2026-12-27 11:00:15,154 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: CAMS Mailback Receipt
+2026-12-27 11:00:15,600 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: CAMS Mailback Receipt
+2026-12-27 11:00:16,625 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Weekly Business Summary For the Period: 01-Dec-2026 to 10-Dec-2026
+2026-12-27 11:00:16,981 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: CAMS - PPFAS Mutual Fund - Brokerage Statement 
+2026-12-27 11:00:17,449 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 11:00:17,855 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 11:00:18,510 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Brokerage Structure :- ARN-335644 / BHAVIN GOYAL
+2026-12-27 11:00:18,954 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 11:00:19,497 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 11:00:19,862 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details 
+2026-12-27 11:00:20,316 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details 
+2026-12-27 11:00:20,844 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: HSBC Mutual Fund – Commission Structure for the period from 01-Dec-2026 to 31-De
+2026-12-27 11:00:21,236 [INFO] [cron] mailback_sync | [CAMS] Processing email: WBR49. SIP/STP procured for the period, Request Id:220638803R49
+2026-12-27 11:00:21,244 [INFO] [cron] mailback_sync | [CAMS-WBR49] Report code resolved
+2026-12-27 11:00:21,246 [INFO] [cron] mailback_sync | [CAMS-WBR49] No data — marking read, skipping
+2026-12-27 11:00:22,203 [INFO] [cron] mailback_sync | [CAMS] Processing email: WBR9. Investor Static details feed - CRMS Format, Request
+ Id:220638757R9
+2026-12-27 11:00:22,206 [INFO] [cron] mailback_sync | [CAMS-WBR9] Report code resolved
+2026-12-27 11:00:22,209 [INFO] [cron] mailback_sync | [CAMS-WBR9] No data — marking read, skipping
+2026-12-27 11:00:23,077 [INFO] [cron] mailback_sync | [CAMS] Processing email: WBR2. Investor Transactions for a Period, Request Id:220638668R2
+2026-12-27 11:00:23,080 [INFO] [cron] mailback_sync | [CAMS-WBR2] Report code resolved
+2026-12-27 11:00:23,082 [INFO] [cron] mailback_sync | [CAMS-WBR2] No data — marking read, skipping
+2026-12-27 11:00:23,994 [INFO] [cron] mailback_sync | [KFinTech] Found 3 unread mailback emails
+2026-12-27 11:00:24,408 [INFO] [cron] mailback_sync | [KFinTech] Processing email: Transaction Feeds Report for Ref.No:WBTRN31620962
+2026-12-27 11:00:24,416 [INFO] [cron] mailback_sync | [KFinTech] Skipping non-report email (marking read): Transaction Feeds Report for Ref.No:WBTRN31620962
+2026-12-27 11:00:25,331 [INFO] [cron] mailback_sync | [KFinTech] Processing email: Subscribed SIP Registrations Report for Ref. No. : WSREG9027291
+2026-12-27 11:00:25,342 [INFO] [cron] mailback_sync | [KFinTech-MFSD243] Report code resolved
+2026-12-27 11:00:25,351 [INFO] [cron] mailback_sync | [KFinTech-MFSD243] Download URL found
+2026-12-27 11:00:25,352 [INFO] [cron] mailback_sync | [KFinTech-MFSD243] Downloading https://scdelivery.kfintech.com/c/?u=iuuqt%3B00ett%2Flgjoufdi%2Fdpn0ettepxompbe0sfqpsut0hfofsbuf%40rszuzqf%3EV%7BO9W2OTSVd6NEJ4NklyNUl3Nkh4gEJxNkZyNkJ4&p=qqttqbdb.bqeesknn--346744692-89243386-6B34-40A6-A535-700BF539154C.131.1&e=s1
+2026-12-27 11:00:26,633 [INFO] [cron] mailback_sync | [KFinTech-MFSD243] Extracted MFSD313_WSREG9027291_466968_0.csv (390 bytes)
+2026-12-27 11:00:27,357 [INFO] [cron] mailback_sync | [KFinTech-MFSD243] MFSD313_WSREG9027291_466968_0.csv contains 0 data rows — moving to done (no-op)
+2026-12-27 11:00:27,788 [INFO] [cron] mailback_sync | [KFinTech] Processing email: Investor Master Information Report for Ref.No:WBMST10439857
+2026-12-27 11:00:27,791 [INFO] [cron] mailback_sync | [KFinTech] Skipping non-report email (marking read): Investor Master Information Report for Ref.No:WBMST10439857
+2026-12-27 11:00:29,346 [INFO] [cron] background_worker | [MAILBACK] checked=31 downloaded=1 parsed=1 failed=0 no_data=3 retry=0 errors=0
+2026-12-27 11:00:29,349 [INFO] [cron] background_worker | [mailback] -> OK
+2026-12-27 11:00:29,350 [INFO] [cron] background_worker | [NAV-LIVE] Starting
+2026-12-27 11:00:29,391 [INFO] [cron] nav_service | [AMFI] Downloading NAV file from https://portal.amfiindia.com/spages/NAVAll.txt
+2026-12-27 11:00:30,493 [INFO] [cron] nav_service | [NAV-PARSE] Parsed 14181 records | column counts seen: {8: 14314}
+2026-12-27 11:00:30,509 [INFO] [cron] nav_service | [NAV-SAVE] Saved nav_data/nav_2026-12-24.txt: 1542603 bytes, 18132 rows (source=live)
+2026-12-27 11:00:30,518 [INFO] [cron] nav_service | [AMFI] NAV file overwritten: nav_data/nav_2026-12-24.txt (1542603 bytes, 18435 lines) | NAV Date: 2026-12-24
+2026-12-27 11:00:30,520 [INFO] [cron] nav_service | [NAV-DB] File ready. Starting database ingestion for nav_data/nav_2026-12-24.txt...
+2026-12-27 11:00:31,910 [INFO] [cron] nav_db | [NAV-DB] Ingested 4377 records (skipped 0) for date 2026-12-24
+2026-12-27 11:00:31,912 [INFO] [cron] nav_service | [NAV-DB] Success: Inserted 4377 NAV records
+2026-12-27 11:00:31,912 [INFO] [cron] background_worker | [NAV-LIVE] ok=True ran=True reason=downloaded and ingested
+2026-12-27 11:00:31,912 [INFO] [cron] background_worker | [nav_live] -> OK
+2026-12-27 11:00:31,912 [INFO] [cron] background_worker | [NAV-PREV] Starting
+2026-12-27 11:00:31,978 [INFO] [cron] nav_service | [AMFI-HIST] Already have 2026-12-23 — skipping fetch
+2026-12-27 11:00:31,979 [INFO] [cron] background_worker | [NAV-PREV] ok=True ran=False reason=already have 2026-12-23
+2026-12-27 11:00:31,979 [INFO] [cron] background_worker | [nav_previous] -> OK
+2026-12-27 11:00:31,979 [INFO] [cron] background_worker | BACKGROUND WORKER RUN COMPLETE  @ 2026-12-27T11:00:31  (trigger=cron)
+2026-12-27 11:00:31,979 [INFO] [cron] background_worker | ======================================================================
+2026-12-27 11:00:31,981 [INFO] [cron] background_worker | [WORKER] data_version bumped
+──── worker end   2026-12-27 11:00:32 IST (exit=0) ────
+──── worker start 2026-12-27 15:00:01 IST ────
+2026-12-27 15:00:03,425 [INFO] [cron] background_worker | ======================================================================
+2026-12-27 15:00:03,425 [INFO] [cron] background_worker | BACKGROUND WORKER RUN  @ 2026-12-27T15:00:03  (trigger=cron, pid=23720)
+2026-12-27 15:00:03,425 [INFO] [cron] background_worker | ======================================================================
+2026-12-27 15:00:05,018 [INFO] [cron] background_worker | [MAILBACK] Starting
+2026-12-27 15:00:07,302 [INFO] [cron] mailback_sync | [IMAP] Connected
+2026-12-27 15:00:07,709 [INFO] [cron] mailback_sync | [CAMS] Found 25 unread mailback emails
+2026-12-27 15:00:08,334 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 15:00:08,944 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 15:00:09,459 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: NFO Brokerage Rate : New Fund Offer JioBlackRock Life Cycle Fund
+ 2056
+2026-12-27 15:00:09,972 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 15:00:10,998 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: NFO Brokerage Rate : New Fund Offer JioBlackRock Life Cycle Fund
+ 2056
+2026-12-27 15:00:11,410 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details 
+2026-12-27 15:00:11,919 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 15:00:12,341 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 15:00:12,739 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: CAMS Mailback Receipt
+2026-12-27 15:00:13,139 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: CAMS Mailback Receipt
+2026-12-27 15:00:13,549 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: CAMS Mailback Receipt
+2026-12-27 15:00:13,961 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: CAMS Mailback Receipt
+2026-12-27 15:00:14,373 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: CAMS Mailback Receipt
+2026-12-27 15:00:14,779 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: CAMS Mailback Receipt
+2026-12-27 15:00:15,187 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: CAMS Mailback Receipt
+2026-12-27 15:00:16,256 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Weekly Business Summary For the Period: 01-Dec-2026 to 10-Dec-2026
+2026-12-27 15:00:16,621 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: CAMS - PPFAS Mutual Fund - Brokerage Statement 
+2026-12-27 15:00:17,034 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 15:00:17,416 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 15:00:18,052 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Brokerage Structure :- ARN-335644 / BHAVIN GOYAL
+2026-12-27 15:00:18,467 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 15:00:18,907 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details
+2026-12-27 15:00:19,392 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details 
+2026-12-27 15:00:19,902 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: Updation of Social Media Details 
+2026-12-27 15:00:20,329 [INFO] [cron] mailback_sync | [CAMS] Skipping non-WBR email: HSBC Mutual Fund – Commission Structure for the period from 01-Dec-2026 to 31-De
+2026-12-27 15:00:20,820 [INFO] [cron] mailback_sync | [KFinTech] Found 0 unread mailback emails
+2026-12-27 15:00:21,779 [INFO] [cron] background_worker | [MAILBACK] checked=25 downloaded=0 parsed=0 failed=0 no_data=0 retry=0 errors=0
+2026-12-27 15:00:21,780 [INFO] [cron] background_worker | [mailback] -> OK
+2026-12-27 15:00:21,780 [INFO] [cron] background_worker | [NAV-LIVE] Starting
+2026-12-27 15:00:21,791 [INFO] [cron] nav_service | [AMFI] Downloading NAV file from https://portal.amfiindia.com/spages/NAVAll.txt
+2026-12-27 15:00:22,765 [INFO] [cron] nav_service | [NAV-PARSE] Parsed 14181 records | column counts seen: {8: 14314}
+2026-12-27 15:00:22,782 [INFO] [cron] nav_service | [NAV-SAVE] Saved nav_data/nav_2026-12-24.txt: 1542603 bytes, 18132 rows (source=live)
+2026-12-27 15:00:22,791 [INFO] [cron] nav_service | [AMFI] NAV file overwritten: nav_data/nav_2026-12-24.txt (1542603 bytes, 18435 lines) | NAV Date: 2026-12-24
+2026-12-27 15:00:22,794 [INFO] [cron] nav_service | [NAV-DB] File ready. Starting database ingestion for nav_data/nav_2026-12-24.txt...
+2026-12-27 15:00:24,202 [INFO] [cron] nav_db | [NAV-DB] Ingested 4377 records (skipped 0) for date 2026-12-24
+2026-12-27 15:00:24,204 [INFO] [cron] nav_service | [NAV-DB] Success: Inserted 4377 NAV records
+2026-12-27 15:00:24,205 [INFO] [cron] background_worker | [NAV-LIVE] ok=True ran=True reason=downloaded and ingested
+2026-12-27 15:00:24,205 [INFO] [cron] background_worker | [nav_live] -> OK
+2026-12-27 15:00:24,205 [INFO] [cron] background_worker | [NAV-PREV] Starting
+2026-12-27 15:00:24,284 [INFO] [cron] nav_service | [AMFI-HIST] Already have 2026-12-23 — skipping fetch
+2026-12-27 15:00:24,284 [INFO] [cron] background_worker | [NAV-PREV] ok=True ran=False reason=already have 2026-12-23
+2026-12-27 15:00:24,284 [INFO] [cron] background_worker | [nav_previous] -> OK
+2026-12-27 15:00:24,284 [INFO] [cron] background_worker | BACKGROUND WORKER RUN COMPLETE  @ 2026-12-27T15:00:24  (trigger=cron)
+2026-12-27 15:00:24,284 [INFO] [cron] background_worker | ======================================================================
+2026-12-27 15:00:24,286 [INFO] [cron] background_worker | [WORKER] data_version bumped
+──── worker end   2026-12-27 15:00:24 IST (exit=0) ────
