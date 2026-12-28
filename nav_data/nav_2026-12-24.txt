@@ -11802,8 +11802,8 @@ Franklin Templeton Mutual Fund
  
 HDFC Mutual Fund
  
-149180;INF179KC1BO4;-;HDFC Developed World Overseas Equity Passive FOF;;;20.395;23-Dec-2026
-149181;INF179KC1BP1;-;HDFC Developed World Overseas Equity Passive FOF;;;19.913;23-Dec-2026
+149180;INF179KC1BO4;-;HDFC Developed World Overseas Equity Passive FOF;;;20.414;24-Dec-2026
+149181;INF179KC1BP1;-;HDFC Developed World Overseas Equity Passive FOF;;;19.931;24-Dec-2026
  
 ICICI Prudential Mutual Fund
  
