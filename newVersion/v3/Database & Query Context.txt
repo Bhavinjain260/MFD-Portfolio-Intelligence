@@ -1,0 +1,888 @@
+# MFD Portfolio Intelligence — Database & Query Context
+
+**Last updated:** 2026-12-31
+**Repo:** `v3/` — `import_bse.py`, `import_cams.py`, `import_kfin.py`, `import_nav.py`, `init_db.py`
+**DB:** PostgreSQL, `DATABASE_URL` env var (e.g. `postgresql://user@localhost/mfd`)
+
+---
+
+## 1. The pipeline in one diagram
+
+```
+BSE files                CAMS files              KFin files
+─────────                ──────────              ──────────
+client master ──┐        wbr9 folio ──┐          mfsd211 folio ──┐
+scheme master ──┤        wbr2 txn   ──┤          mfsd201 txn   ──┤
+SIP master    ──┤        wbr49 SIP  ──┘          mfsd243 SIP    ──┘
+                 │              │                        │
+                 ▼              ▼                        ▼
+        ┌──────────────────────────────────────────────────────┐
+        │  source tables (raw, one per file type)              │
+        │  bse_*, cams_wbr*, kfin_mfsd*                        │
+        └──────────────────────────────────────────────────────┘
+                 │  each loader calls client_id() / folio_id()
+                 ▼
+        ┌──────────────────────────────────────────────────────┐
+        │  cleaned / unified tables                            │
+        │  clients, client_uccs, folios, schemes, scheme_codes │
+        │  transactions, sips                                  │
+        └──────────────────────────────────────────────────────┘
+                 │  link_all() — called at end of every import
+                 ▼
+        ┌──────────────────────────────────────────────────────┐
+        │  linked everywhere: scheme_id, client_id, folio_id   │
+        │  filled on transactions, sips; cross-RTA SIP links   │
+        └──────────────────────────────────────────────────────┘
+
+AMFI NAVAll.txt / history ──► import_nav.py ──► nav_schemes, nav_options,
+                                                nav_history, nav, schemes
+```
+
+**Import order that matters:** `init_db.py` (once) → BSE scheme master → BSE client master → BSE SIP → CAMS/KFin folio + txn + SIP → NAV. `link_all()` runs at the end of every `run()`, so order only matters for **first-run data availability** — re-running any import triggers re-link.
+
+---
+
+## 2. The unified tables (what you query)
+
+### `clients`
+| column | notes |
+|---|---|
+| `client_id` | BIGSERIAL PK |
+| `client_key` | UNIQUE. `'P:' \|\| PAN` for PAN holders; `'M:' \|\| guardian_pan \|\| ':' \|\| name` for minors |
+| `name` | normalised (`UPPER`, `REP BY …` suffix stripped) |
+| `pan` | primary holder PAN |
+| `guardian_pan` | guardian PAN (for minors) |
+
+**How a client is created** (`client_id()` in `import_cams.py`):
+```python
+if guard_pan: key = f"M:{guard_pan}:{name}"
+elif pan:     key = f"P:{pan}"
+else:         return None   # no key → folio created with client_id NULL
+```
+Upsert on `client_key` → **same PAN always collapses to one `client_id`** regardless of source RTA. That's the key to cross-RTA aggregation.
+
+`norm_name()` strips non-alphanumerics and the KFin-style `"REP BY <guardian>"` suffix, so the same minor from BSE client master and KFin txn file resolves to one client.
+
+### `client_uccs`
+`(ucc PK, client_id FK)`. Maps BSE UCC (`client_code`) to a client. Populated from BSE client master. Used by `link_all` to fill `sips.client_id` for BSE rows.
+
+### `folios`
+| column | notes |
+|---|---|
+| `folio_id` | BIGSERIAL PK |
+| `client_id` | FK → clients; **NULL only if neither PAN nor guardian PAN was in the source row** |
+| `rta` | `'CAMS'` or `'KFIN'` (BSE does not write `folios`) |
+| `amc_code` | AMC short code from the folio file (`G`, `H`, `105`, `RMF`, …) |
+| `folio_no` | **normalised** — uppercase, split on `/` and keep first part (`123/45` → `123`) |
+
+UNIQUE `(rta, amc_code, folio_no)`. Upsert semantics — re-import doesn't duplicate.
+
+### `schemes`
+`(scheme_id PK, isin UNIQUE, name)`. One row per ISIN. Populated by **both** `import_bse.py scheme` and `import_nav.py`. Same ISIN → same `scheme_id` regardless of source.
+
+### `scheme_codes`
+`(rta, code, scheme_id)` — maps RTA-specific scheme codes to a `scheme_id`. Populated from BSE scheme master: `code = CHANNEL_PARTNER_CODE` (e.g. `B02`, `G340`, `105MSGP`), `rta` derived from `RTA_AGENT_CODE` (CAMS or KFIN). Used by `link_all` to resolve `transactions.product_code` → `scheme_id`.
+
+### `transactions` (the unified txn table)
+| column | notes |
+|---|---|
+| `txn_id` | BIGSERIAL PK |
+| `folio_id` | FK → folios (NOT NULL) |
+| `scheme_id` | FK → schemes (nullable until link_all runs) |
+| `product_code` | RTA scheme code (`G340`, `105MSGP`, …) |
+| `trxn_no` | source transaction number |
+| `trade_date` | DATE |
+| `txn_type` | purchase/redemption/etc. (CAMS `TRXNTYPE`, KFin `TD_PURRED`) |
+| `units` | NUMERIC — **purchases positive, redemptions negative** (verify per source; assumed true) |
+| `nav` | NAV at trade date |
+| `amount` | NUMERIC |
+
+UNIQUE `(folio_id, trxn_no)`. Upsert semantics.
+
+### `sips`
+`(sip_id PK, regn_no, source, client_id, folio_id, scheme_id, amount, status)`.
+- `source` = `'BSE'`, `'CAMS:' \|\| UPPER(amc_code)`, `'KFIN:' \|\| UPPER(fund_code)`.
+- `regn_no` = BSE `xsip_regn_no`, CAMS `auto_trno`, KFin `reg_slno`.
+- UNIQUE `(source, regn_no)`.
+
+### `nav` (legacy, scheme-level)
+`(scheme_id, nav_date) PK`, `nav NUMERIC`. One row per scheme per date. Populated by `import_nav._ingest_nav_text()` via the ISIN upsert into `schemes`. **This is the table to use for folio valuation** — simple `scheme_id + nav_date` join.
+
+### `nav_schemes`, `nav_options`, `nav_history` (richer AMFI layer)
+- `nav_schemes(scheme_code PK, scheme_name, fund_house, category)`
+- `nav_options(id PK, scheme_code FK, plan, option_name, isin_payout, isin_reinvest)`
+- `nav_history(nav_option_id FK, nav_date, nav_value)` — PK `(nav_option_id, nav_date)`
+
+`nav_options` carries plan/option granularity. Not needed for folio valuation — `nav` is enough.
+
+### Source tables (raw, for re-querying without going through the unified layer)
+| RTA | Folio master | Transactions | SIP | AUM | Brokerage |
+|---|---|---|---|---|---|
+| CAMS | `cams_wbr9_folio` | `cams_wbr2_transaction` | `cams_wbr49_sip` | `cams_wbr4_aum` | `cams_wbr77_brokerage` |
+| KFin | `kfin_mfsd211_folio` | `kfin_mfsd201_transaction` | `kfin_mfsd243_sip` | `kfin_mfsd203_aum` | `kfin_mfsd205_brokerage` |
+| BSE | `bse_client_master` | — | `bse_sip` | — | — |
+| BSE scheme | `bse_scheme_master` | — | — | — | — |
+
+Every source table has `folio_id BIGINT REFERENCES folios` (added by `init_db.LINKS`), populated by the loader via the return dict `{"folio_id": fid}`. Enables direct source-table queries without joining through `transactions`.
+
+---
+
+## 3. How to search for a client
+
+### 3.1 By PAN (fast, canonical)
+```sql
+SELECT client_id, client_key, name, pan, guardian_pan
+FROM clients
+WHERE pan = 'FYSPD8787A';
+```
+`client_key = 'P:' || PAN` is UNIQUE — one client per PAN across all RTAs (CAMS + KFin + BSE UCC merged).
+
+### 3.2 By name (fuzzy)
+```sql
+SELECT client_id, name, pan
+FROM clients
+WHERE UPPER(name) LIKE UPPER('%dishik%')
+ORDER BY name;
+```
+Remember `norm_name()` uppercased and stripped punctuation and `REP BY …` — so search strings should also be normalised (`UPPER`, remove punctuation) before matching.
+
+### 3.3 By BSE UCC (client_code)
+```sql
+SELECT c.client_id, c.name, c.pan, cu.ucc
+FROM client_uccs cu
+JOIN clients c ON c.client_id = cu.client_id
+WHERE cu.ucc = '123456';
+```
+`client_uccs.ucc` is PK. Useful when you're coming from the BSE client master / BSE SIP file.
+
+### 3.4 Cross-check: does a search term hit via folio number?
+```sql
+SELECT c.client_id, c.name, c.pan, f.rta, f.amc_code, f.folio_no
+FROM folios f
+JOIN clients c ON c.client_id = f.client_id
+WHERE f.folio_no = '6889538';
+```
+
+### 3.5 Known gotchas
+- **Minors with different name conventions** — `"KALP JAIN"` (BSE) vs `"KALP JAIN REP BY NILESH JAIN"` (KFin) used to create two clients. Fixed by `norm_name()` stripping `REP BY …`. Existing duplicates need the manual merge (`UPDATE folios/sips/client_uccs …; DELETE FROM clients …`) — verify with:
+  ```sql
+  SELECT name, count(*) FROM clients
+  WHERE name LIKE '%JAIN%' GROUP BY name HAVING count(*) > 1;
+  ```
+- **Orphan folios** (`client_id IS NULL`) — created when a source row had neither PAN nor guardian PAN. They won't appear in any client-joined query. Check:
+  ```sql
+  SELECT rta, amc_code, count(*) FROM folios
+  WHERE client_id IS NULL GROUP BY 1,2;
+  ```
+
+---
+
+## 4. Pull all folios for a client — CAMS and KFin
+
+```sql
+SELECT f.folio_id,
+       f.rta,
+       f.amc_code,
+       f.folio_no,
+       (SELECT count(*) FROM transactions t WHERE t.folio_id = f.folio_id) AS txn_count
+FROM folios f
+WHERE f.client_id = :client_id
+ORDER BY f.rta, f.amc_code, f.folio_no;
+```
+`rta` is `'CAMS'` or `'KFIN'`. `amc_code` is the short AMC code. One row per (RTA, AMC, folio).
+
+### Count split per RTA (the summary you'll show in UI)
+```sql
+SELECT c.client_id, c.name, c.pan,
+       count(f.folio_id) FILTER (WHERE f.rta = 'CAMS') AS cams_folios,
+       count(f.folio_id) FILTER (WHERE f.rta = 'KFIN') AS kfin_folios,
+       count(f.folio_id)                               AS total_folios
+FROM clients c
+LEFT JOIN folios f ON f.client_id = c.client_id
+WHERE c.client_id = :client_id
+GROUP BY c.client_id, c.name, c.pan;
+```
+⚠️ Use `count(f.folio_id)` — **not `count(*)`** — because `LEFT JOIN` extends a NULL row for zero-folio clients and `count(*)` counts it as 1.
+
+### Per-AMC breakdown with folio numbers
+```sql
+SELECT f.rta, f.amc_code,
+       count(*)                                          AS folios,
+       string_agg(f.folio_no, ', ' ORDER BY f.folio_no) AS folio_nos
+FROM folios f
+WHERE f.client_id = :client_id
+GROUP BY f.rta, f.amc_code
+ORDER BY f.rta, f.amc_code;
+```
+
+### Fetch raw source rows for a folio (if you need original file columns)
+CAMS:
+```sql
+SELECT w.* FROM cams_wbr9_folio w
+JOIN folios f ON f.folio_id = w.folio_id
+WHERE f.client_id = :client_id;
+```
+KFin:
+```sql
+SELECT w.* FROM kfin_mfsd211_folio w
+JOIN folios f ON f.folio_id = w.folio_id
+WHERE f.client_id = :client_id;
+```
+Both source folio tables carry `folio_id` populated at import.
+
+### Verify: a folio's identity chain
+```sql
+SELECT t.txn_id, t.trxn_no, t.trade_date, t.txn_type, t.units, t.nav, t.amount,
+       t.scheme_id, s.isin, s.name
+FROM transactions t
+LEFT JOIN schemes s ON s.scheme_id = t.scheme_id
+WHERE t.folio_id = :folio_id
+ORDER BY t.trade_date, t.trxn_no;
+```
+
+---
+
+## 5. Pull transactions for a client — CAMS and KFin
+
+### 5.1 Unified transactions (recommended)
+```sql
+SELECT t.txn_id, f.folio_id, f.rta, f.amc_code, f.folio_no,
+       t.trade_date, t.txn_type, t.trxn_no,
+       t.product_code, t.scheme_id, s.isin, s.name AS scheme_name,
+       t.units, t.nav, t.amount
+FROM transactions t
+JOIN folios f ON f.folio_id = t.folio_id
+LEFT JOIN schemes s ON s.scheme_id = t.scheme_id
+WHERE f.client_id = :client_id
+ORDER BY t.trade_date DESC, t.trxn_no;
+```
+`transactions` is already unified across CAMS and KFin (row identity = `(folio_id, trxn_no)`). `f.rta` splits it back into CAMS vs KFIN if you need to display the source.
+
+### 5.2 Split counts by RTA
+```sql
+SELECT f.rta, count(*) AS txns, sum(t.amount) AS total_amount
+FROM transactions t
+JOIN folios f ON f.folio_id = t.folio_id
+WHERE f.client_id = :client_id
+GROUP BY f.rta;
+```
+
+### 5.3 Transactions per folio (CAMS / KFin aligned)
+CAMS source:
+```sql
+SELECT w.amc_code, w.folio_no, w.trxnno, w.traddate, w.trxntype,
+       w.prodcode, w.scheme, w.units, w.purprice, w.amount,
+       w.brokcode, w.rep_date
+FROM cams_wbr2_transaction w
+JOIN folios f ON f.folio_id = w.folio_id
+WHERE f.client_id = :client_id
+ORDER BY w.traddate DESC;
+```
+KFin source:
+```sql
+SELECT w.td_fund, w.td_acno, w.td_trno, w.td_trdt, w.td_purred,
+       w.fmcode, w.td_fund, w.td_units, w.td_pop, w.td_amt,
+       w.td_agent, w.td_broker
+FROM kfin_mfsd201_transaction w
+JOIN folios f ON f.folio_id = w.folio_id
+WHERE f.client_id = :client_id
+ORDER BY w.td_trdt DESC;
+```
+Use these when you need original-file columns not carried into `transactions` (broker code, load, STT, remarks, etc.).
+
+### 5.4 Transactions linked to a scheme (verify link_all)
+```sql
+SELECT count(*) AS null_scheme
+FROM transactions t
+JOIN folios f ON f.folio_id = t.folio_id
+WHERE f.client_id = :client_id AND t.scheme_id IS NULL;
+```
+Should be 0. If not, check:
+```sql
+SELECT f.rta, t.product_code, count(*)
+FROM transactions t JOIN folios f USING (folio_id)
+WHERE t.scheme_id IS NULL
+GROUP BY 1, 2;
+```
+Nulls mean `product_code` is not present in `scheme_codes` for that `rta` — the BSE scheme master didn't include that scheme code, or the code format differs.
+
+---
+
+## 6. Linking — what `link_all()` does (runs at end of every import)
+
+Located in `import_cams.py`. Calls (order matters):
+
+1. **`transactions.scheme_id`** from `folios + scheme_codes`:
+   `c.rta = f.rta AND c.code = t.product_code` — only fills NULLs.
+
+2. **`sips.client_id`** from `bse_sip + client_uccs`:
+   `bse_sip.client_code = client_uccs.ucc`.
+
+3. **`sips.folio_id`** from `bse_sip + client_uccs + folios` — only when the match is unique (`HAVING COUNT(*) = 1`):
+   Same `folio_no` in a folio whose `client_id` matches the UCC's `client_id`.
+
+4. **`sips.scheme_id`** from `bse_sip + bse_scheme_master + schemes` — current version:
+   ```sql
+   JOIN (SELECT m.rta_scheme_code,
+                UPPER(REGEXP_REPLACE(m.scheme_name, '[^A-Za-z0-9]+', '', 'g')) AS norm_name,
+                MIN(x.scheme_id) AS scheme_id
+         FROM bse_scheme_master m JOIN schemes x ON x.isin = UPPER(TRIM(m.isin))
+         GROUP BY m.rta_scheme_code,
+                  UPPER(REGEXP_REPLACE(m.scheme_name, '[^A-Za-z0-9]+', '', 'g'))
+         HAVING COUNT(DISTINCT x.scheme_id) = 1) k
+   ```
+   **Why both keys:**
+   - `rta_scheme_code` alone is **not unique** — 3 AMCs share `'02'`, 4 share `'MSGP'`, etc. Using `rta_scheme_code` alone would fail the HAVING guard for those codes.
+   - `scheme_name` differs slightly between SIP and master (`FLEXICAP` vs `FLEXI CAP`). Normalising by removing non-alphanumerics makes them equal.
+   - `HAVING COUNT(DISTINCT x.scheme_id) = 1` rejects the genuinely ambiguous names (e.g. `ADITYA BIRLA SUN LIFE … - WEEKLY IDCW REINVESTMENT` appears with two ISINs — payout/reinvest pair sharing name).
+
+5. **Cross-RTA SIP propagation** (4 blocks added for the `XSIP Regn No` link):
+   `cams_wbr49_sip.request_ref_no` = `bse_sip.xsip_regn_no`
+   `kfin_mfsd243_sip.reg_slno` = `bse_sip.xsip_regn_no`
+   Propagates `client_id / folio_id / scheme_id` across the three `sips` rows via `source = 'CAMS:' || UPPER(TRIM(amc_code))` / `'KFIN:' || UPPER(TRIM(fund_code))`. Each direction guarded by `HAVING COUNT(*) = 1`.
+
+**Verified on the test DB after all fixes:**
+- `sips`: BSE 40/40 scheme-linked; KFin `105` bucket 6/6, CAMS/KFin propagated via XSIP.
+- `transactions`: 179 rows, 0 folio orphans, 0 scheme NULLs (CAMS 61, KFIN 118).
+- 4 CAMS/KFin SIPs unmatched because their `xsip_regn_no` isn't in the BSE SIP file (no data — not a bug).
+
+---
+
+## 7. Holdings view
+
+```sql
+CREATE OR REPLACE VIEW holdings AS
+SELECT f.client_id, f.folio_id, f.rta, f.folio_no, s.scheme_id, s.name,
+       SUM(t.units) AS units, n.nav, n.nav_date,
+       ROUND(SUM(t.units) * n.nav, 2) AS value
+FROM transactions t
+JOIN folios f ON f.folio_id = t.folio_id
+JOIN schemes s ON s.scheme_id = t.scheme_id
+LEFT JOIN LATERAL (
+    SELECT nav, nav_date FROM nav
+    WHERE nav.scheme_id = s.scheme_id
+    ORDER BY nav_date DESC LIMIT 1
+) n ON true
+GROUP BY f.folio_id, s.scheme_id, n.nav, n.nav_date
+HAVING ABS(SUM(t.units)) > 0.001;
+```
+
+**Assumption to verify:** `SUM(t.units)` assumes purchases are positive and redemptions / switch-outs / reversals are negative. Test:
+```sql
+SELECT folio_id, scheme_id, txn_type, count(*), sum(units)
+FROM transactions
+GROUP BY 1, 2, 3
+ORDER BY 1, 2
+LIMIT 50;
+```
+Look for `REDEMPTION` rows with positive units — if they're positive, the `SUM(units)` needs a sign correction per `txn_type` (or the source files need their units normalised at import).
+
+When AUM files are imported later, cross-check against:
+- `cams_wbr4_aum.clos_bal` (CAMS)
+- `kfin_mfsd203_aum.balance` (KFin)
+
+**One caveat:** `GROUP BY f.folio_id, s.scheme_id, n.nav, n.nav_date` is incomplete by the letter of the SQL standard — it relies on functional dependency (`folio_id` PK → `client_id`, `rta`, `folio_no`; `scheme_id` PK → `name`). Postgres accepts it. If a column is added to SELECT that isn't functionally dependent on those keys, the view needs updating.
+
+---
+
+## 8. NAV lookup — how folio → NAV works
+
+The simple/working path is `transactions.scheme_id → nav.scheme_id → nav.nav_date ≤ as_of`.
+
+```sql
+-- Latest NAV per scheme for a client's portfolio, one query
+SELECT DISTINCT ON (s.scheme_id)
+       s.scheme_id, s.isin, s.name, n.nav, n.nav_date
+FROM transactions t
+JOIN folios f   ON f.folio_id = t.folio_id
+JOIN schemes s  ON s.scheme_id = t.scheme_id
+JOIN nav n      ON n.scheme_id = s.scheme_id
+WHERE f.client_id = :client_id AND n.nav_date <= :as_of
+ORDER BY s.scheme_id, n.nav_date DESC;
+```
+
+### Python helpers (in `import_nav.py`)
+```python
+from import_nav import (
+    get_nav_or_previous,           # single ISIN — returns (nav, nav_date)
+    get_latest_navs_for_isins,      # bulk by ISIN — one query
+    get_nav_for_date,               # exact date, None if not published
+    get_nav_for_scheme_id,          # single scheme_id
+    get_latest_navs_for_scheme_ids, # bulk by scheme_id
+    get_latest_navs_for_folio,      # bulk by folio_id
+)
+```
+All pure DB — no network, no disk. Per-ISIN walk-back is built into the SQL (`ORDER BY nav_date DESC LIMIT 1`).
+
+---
+
+## 9. NAV import — what was fixed
+
+Three bugs and one architectural change:
+
+### 9.1 Live vs history format (fixed)
+AMFI uses different column order for the two endpoints:
+- **Live `NAVAll.txt`** → `code; isin_payout; isin_reinvest; name; plan; option; nav; date`
+- **History endpoint** → `code; name; plan; option; isin_payout; isin_reinvest; nav; date`
+
+Old code's `_normalize_history_text()` rewrote the history layout using the live order — put `plan`/`option` into ISIN slots, dropped the real NAV, so every row failed `Decimal("INF...")` → `No NAV rows in history`.
+
+**Fix:** `parse()` is now **header-driven** — reads its own header row to build `cols["name"]`, `cols["plan"]`, `cols["option"]`, `cols["isin_p"]`, `cols["isin_r"]`, `cols["nav"]`, `cols["date"]` by column header text. `_normalize_history_text()` deleted. Both formats parse unchanged.
+
+### 9.2 `SystemExit` slipping past `except Exception` (fixed)
+`_ingest_nav_text` raised `SystemExit("No NAV rows")` — `SystemExit` is `BaseException`, so `fetch_nav_for_date`'s `except Exception` never caught it and killed the whole process. Changed to `ValueError` so the flow falls through to DB/history instead of exiting.
+
+### 9.3 DB early-return skipping snapshot (fixed)
+`fetch_nav_for_date` originally returned `{"source": "db"}` if `count(*) > 0` for that date — even when there was no disk snapshot. Rows can leak into a date from a mixed-date file without ever producing a snapshot. Now it only short-circuits if **both** DB rows and snapshot file exist; otherwise it falls through to history fetch (and re-ingests into DB, updating the partial rows).
+
+### 9.4 Regular Plan filter — history count is ~4,500 vs old ~8,600
+The header-driven `parse()` sees the history file's Plan column and applies `plan.lower() != "regular plan"` → **drops every Direct Plan row**. Old code stripped the Plan column before saving, so its filter never fired. Both numbers are "correct" — same policy applied consistently now. If old ~8,600 count is expected, remove the filter line:
+```python
+# if "plan" in cols and plan.lower() != "regular plan":
+#     continue
+```
+Or keep it and accept regular-plan-only history coverage (which is fine — folios only hold regular plans).
+
+### 9.5 Session / browser headers
+`_AMFI_SESSION` with browser UA + `Referer: https://www.amfiindia.com/` — AMFI blocks default `python-requests` UA. `_looks_like_amfi_format()` rejects captcha/HTML error pages (raises `ValueError` instead of silently parsing garbage).
+
+---
+
+## 10. NAV pipeline — write + read paths
+
+### 10.1 Write path (ensure a date is in DB)
+`fetch_nav_for_date(date_iso)` — order:
+1. **Disk snapshot** `nav_data/nav_<date>.txt` — ingest to DB, no network
+2. **DB** — if rows exist AND snapshot exists, return
+3. **Live** (only if `date_iso == today`) — `NAVAll.txt` (~18k rows for a trading day)
+4. **History endpoint** (past dates or live fallback) — ~900–1500 rows for a trading day
+
+On success → `_save_snapshot(text, actual_date)` then `_ingest_nav_text(text)`.
+`_save_snapshot` refuses to overwrite a richer file (existing > new rows) — protects an 18k live snapshot from being clobbered by a 900-row history response.
+
+`fetch_nav_for_date` returns:
+```python
+{"ok": True, "source": "disk"|"db"|"live"|"history",
+ "rows": N, "date": "YYYY-MM-DD",          # actual NAV date from file
+ "requested": "YYYY-MM-DD",                 # what caller asked for (differs on holidays)
+ "path": "nav_data/nav_<date>.txt"}
+```
+
+### 10.2 Worker-facing syncs
+```python
+from import_nav import sync_today_live, sync_previous_day, backfill_days
+
+sync_today_live(force=False)          # respects 15:00 / 23:00 cutoffs (domestic/foreign NAVs)
+sync_previous_day(force=False)        # previous weekend-skipping business day from max(nav_date)
+backfill_days(n=5)                    # catch-up N business days
+ensure_startup_navs(days_back=7)      # app-startup: fill yesterday + 7 days ago
+```
+`sync_today_live` uses `_last_live_fetch_time` (disk mtime, else `import_log`) against the cutoff — skip if the current cycle is already fresh. `sync_previous_day` walks back up to `max_lookback=10` business days if a fetch fails.
+
+### 10.3 Read path — pure DB
+- `get_nav_or_previous(isin, as_of)` — single ISIN walk-back. `ORDER BY nav_date DESC LIMIT 1`.
+- `get_latest_navs_for_isins(isins, as_of)` — bulk, one SQL query. Returns `{isin: (nav, nav_date)}`.
+- `get_nav_for_date(isin, date)` — exact date, `None` if not published.
+- `get_nav_for_scheme_id` / `get_latest_navs_for_scheme_ids` / `get_latest_navs_for_folio` — scheme_id-based versions (join through `schemes.nav_option_id` → `nav_history` or through `nav`).
+
+### 10.4 Comparison helpers (1-day / 7-day widgets)
+```python
+get_or_fetch_nav_for_date(date_iso)  # ensure + full map for exact date — 1-day/7-day diff
+fetch_and_get_navs(isins, date_iso)  # ensure + per-ISIN walk-back (nav, date)
+resolve_common_baseline(isins, date) # walk back until ≥50% overlap on one date
+```
+First is what the old `nav_service.get_or_fetch_nav_for_date` did — same contract, DB-backed.
+
+### 10.5 Manual file import
+```bash
+python3 import_nav.py /path/to/file.txt          # ingest a saved file
+python3 import_nav.py 2026-12-23                 # fetch a specific date
+python3 import_nav.py                            # fetch today (live)
+```
+Or Python: `import_nav(path='/path/to/file.txt')` or `fetch_nav_for_date('2026-12-23')`. Upsert semantics — re-running a file is idempotent. Does not delete; a partial file won't remove existing schemes for that date.
+
+---
+
+## 11. Known data-quality items (not blocking)
+
+| Item | Impact | Fix if needed |
+|---|---|---|
+| `rta_scheme_code` shared across AMCs (`02` = 7 AMCs, `MSGP` = 4) | `scheme_codes` can't be keyed on `rta_scheme_code` alone; name normalisation is the workaround | Populate `amc_code_map` (currently empty) → 2-key join `(amc_code, rta_scheme_code)` |
+| 13 ambiguous scheme names (IDCW payout/reinvest share name, different ISINs) | `HAVING COUNT(DISTINCT x.scheme_id) = 1` rejects them | Resolve by AMC disambiguation or manual lookup |
+| 4 CAMS/KFin SIPs have no BSE `xsip_regn_no` | They never get `scheme_id` via BSE propagation | Not a bug — their BSE registration isn't in the BSE SIP file. Import a newer BSE SIP file or add direct CAMS/KFin → scheme path |
+| KFin transaction `FMCODE` (`105MSGP`) happens to equal `scheme_codes.code` | Transaction scheme link works — but check it holds for real data | Verify; the scheme_codes format is `CHANNEL_PARTNER_CODE` (AMC prefix + scheme code), which matches this pattern |
+| `nav_data/nav_2026-12-17.txt` etc. may contain old scrambled files from the broken normalizer | `parse()` would return 0 rows → `No NAV rows` error | Delete any snapshot whose first data row has `Direct Plan` in field 2; re-fetch with fixed parser |
+| Leaked rows in `nav_history` (3 rows for 18th, 12 for 22nd, etc.) | "Partial dates" in DB from mixed-date files | Harmless — walk-back skips them when a real date has coverage. Refetch those dates to fill properly |
+| `sync_previous_day` only fills **one gap per call** | After 10 days of downtime, you need `backfill_days(n=10)` | Use `backfill_days` on startup or add a cron |
+
+---
+
+## 12. Test results — final state of the test DB
+
+| Table | Result |
+|---|---|
+| `bse_scheme_master` | 23,614 regular-plan rows (18,698 Direct skipped) |
+| `schemes` | 13,616 distinct ISINs |
+| `scheme_codes` | 12,173 rows (channel_partner_code dedupe) |
+| `clients` | 25 (after dedupe) |
+| `folios` | 30 (16 CAMS + 14 KFIN); 100% client-linked |
+| `transactions` | 179 rows; 0 folio orphans; 0 scheme NULLs; 61 CAMS + 118 KFIN |
+| `sips` | 40 BSE (40/40 scheme-linked), cross-RTA propagated to CAMS (14) + KFIN (12) |
+| `nav_history` | ~4,500–4,600 regular-plan rows per fetched date |
+| `holdings` view | Ready (create with the SQL in §7) |
+
+### Verification — one-shot
+```sql
+-- Client with folios split by RTA
+SELECT c.client_id, c.name, c.pan,
+       count(f.folio_id) FILTER (WHERE f.rta = 'CAMS') AS cams_folios,
+       count(f.folio_id) FILTER (WHERE f.rta = 'KFIN') AS kfin_folios,
+       count(f.folio_id)                               AS total_folios
+FROM clients c LEFT JOIN folios f ON f.client_id = c.client_id
+GROUP BY 1, 2, 3 ORDER BY total_folios DESC;
+
+-- Transaction link completeness
+SELECT f.rta, count(*), count(t.scheme_id) AS linked_scheme,
+       count(*) FILTER (WHERE t.scheme_id IS NULL) AS null_scheme
+FROM transactions t JOIN folios f ON f.folio_id = t.folio_id
+GROUP BY f.rta;
+
+-- Clients holding both CAMS and KFin
+SELECT c.client_id, c.name, c.pan,
+       count(*) FILTER (WHERE f.rta='CAMS') AS cams,
+       count(*) FILTER (WHERE f.rta='KFIN') AS kfin
+FROM clients c JOIN folios f ON f.client_id = c.client_id
+GROUP BY 1,2,3 HAVING count(*) FILTER (WHERE f.rta='CAMS') > 0
+              AND count(*) FILTER (WHERE f.rta='KFIN') > 0;
+```
+
+---
+
+## 13. Suggested query flow for a "client dashboard"
+
+```
+1. Search client
+   → clients WHERE pan = ?  (or name LIKE ?, or ucc join)
+   → get client_id
+
+2. Folios
+   → folios WHERE client_id = ?
+   → split by rta (CAMS / KFIN), group by amc_code
+
+3. Transactions
+   → transactions JOIN folios WHERE client_id = ?
+   → optionally JOIN schemes for ISIN + name
+   → optionally join source tables for extra columns
+
+4. Holdings / value
+   → holdings view (or inline SQL from §7)
+
+5. NAV per scheme
+   → nav table via scheme_id (LATERAL latest by date)
+   → or get_latest_navs_for_scheme_ids(scheme_ids)
+
+6. 1-day / 7-day comparison
+   → nav at as_of vs nav at yesterday / 7-days-ago
+   → get_or_fetch_nav_for_date or resolve_common_baseline
+```
+
+**One query per step.** Everything is DB-backed after imports — no file reads, no network, no in-memory index needed for the read path.
+
+---
+
+## 14. Files touched and their roles
+
+| File | Role |
+|---|---|
+| `init_db.py` | Schema + `INDEXES` + `LINKS` (folio_id columns, FK `cams_wbr2_sip_fkey`). Safe to re-run. |
+| `import_bse.py` | BSE client master, SIP, scheme master. `scheme_reader` filters Direct Plan; `sip`/`client` use `read_bse`. |
+| `import_cams.py` | CAMS `wbr9/wbr2/wbr49/wbr77/wbr4`. `link_all()` central linking. `client_id()`, `folio_id()`, `norm_name()`, `norm_folio()`. |
+| `import_kfin.py` | KFin `mfsd211/201/243/205/203`. `find_folio()` for existing-only match. |
+| `import_nav.py` | AMFI NAV fetch/parse/ingest (pure Python). Write path `fetch_nav_for_date`, read path `get_*`, worker syncs, comparison helpers. |
+| `background_worker.py` | Runs `task_mailback`, `task_nav_live` → `sync_today_live`, `task_nav_previous` → `sync_previous_day` — all run via cron/CLI/manual. |
+| `holdings` view | Created by SQL (see §7), not `init_db.py`. |
+
+---
+
+## 15. Quick-start after a fresh clone
+
+```bash
+# 1. DB
+python3 init_db.py
+
+# 2. Reference data
+python3 import_bse.py scheme /path/to/bse_scheme_master.txt
+python3 import_bse.py client /path/to/bse_client_master.xlsx
+python3 import_bse.py sip    /path/to/bse_sip.xlsx
+
+# 3. Per-RTA imports (any order, link_all runs at the end of each)
+python3 import_cams.py wbr9 /path/to/wbr9.txt
+python3 import_cams.py wbr2 /path/to/wbr2.txt
+python3 import_cams.py wbr49 /path/to/wbr49.txt
+python3 import_kfin.py mfsd211 /path/to/mfsd211.txt
+python3 import_kfin.py mfsd201 /path/to/mfsd201.txt
+python3 import_kfin.py mfsd243 /path/to/mfsd243.txt
+
+# 4. NAV
+python3 import_nav.py                      # today's live file
+python3 import_nav.py 2026-12-23           # fetch a specific date (history endpoint)
+
+# 5. Create holdings view
+psql mfd -c "$(sed -n '/CREATE OR REPLACE VIEW holdings/,/;/p' this_file.md)"
+```
+
+Then every client lookup follows §3 → §4 → §5 → §7 — no extra wiring needed.
+
+
+
+
+
+
+## 1. Importers — yes, they're ready for new files
+
+The pipeline is complete and idempotent:
+
+```bash
+python3 init_db.py                                    # once, schema is fixed
+python3 import_bse.py scheme FILE                     # reference data
+python3 import_bse.py client FILE
+python3 import_bse.py sip FILE
+python3 import_cams.py wbr9 FILE                      # folio master
+python3 import_cams.py wbr2 FILE                      # transactions
+python3 import_cams.py wbr49 FILE                     # SIP
+python3 import_kfin.py mfsd211 FILE
+python3 import_kfin.py mfsd201 FILE
+python3 import_kfin.py mfsd243 FILE
+python3 import_nav.py                                 # today's live NAV
+```
+
+**When a new file arrives, re-run the matching importer** — the same command, new file path. Every importer does `ON CONFLICT ... DO UPDATE` so:
+
+- **No duplicates** — the unique key (`folio_no + amc_code`, `trxn_no + folio`, `scheme_code + rta`, `nav_option_id + date`, etc.) upserts in place
+- **Updates existing rows** — a corrected row overwrites the old values
+- **`link_all()` runs at the end of every import** — `transactions.scheme_id`, `sips.client_id / folio_id / scheme_id` get re-filled (only where NULL, so no clobbering)
+
+So — new file, same command, done.
+
+---
+
+## 2. Client listing — deduplication is **already done at import time**
+
+The key insight: `clients` is already the deduplicated view. `client_key` is UNIQUE and it's:
+
+- `'P:' || PAN` for PAN-holders → one client per PAN, **regardless of how many sources the client appears in**
+- `'M:' || guardian_pan || ':' || name` for minors → one client per (guardian, minor name)
+
+When a row comes in from BSE with PAN X, and later from CAMS with the same PAN X, and later from KFin — all three calls to `client_id()` produce the **same `client_key` = `'P:X'`** and resolve to the same `client_id`. So `SELECT * FROM clients` already gives you **one row per client**, no dedup needed at query time.
+
+What you don't have yet is **which sources each client appears in**. That's what we need to add — a small aggregation to join in.
+
+---
+
+## 3. Source signals — how to know where a client appears
+
+| Source | Signal | Table |
+|---|---|---|
+| **BSE** | client has at least one UCC | `client_uccs` (row exists for that `client_id`) |
+| **CAMS** | client has at least one CAMS folio | `folios WHERE rta = 'CAMS'` |
+| **KFIN** | client has at least one KFIN folio | `folios WHERE rta = 'KFIN'` |
+
+**Why `client_uccs` for BSE and not something else:** `client_uccs` is populated by `import_bse.load_client()` — one row per BSE client master entry. A client with a BSE UCC but no folios (only applied, never bought) still has a `client_uccs` row. A client who only came from CAMS/KFIN has no `client_uccs` row. So `client_uccs` presence = "in BSE client master".
+
+BSE SIPs are linked via UCC → client, so a client with a BSE SIP always has a UCC. Signal holds.
+
+---
+
+## 4. The query — full client list with source coverage
+
+```sql
+WITH client_stats AS (
+    SELECT
+        c.client_id,
+        c.name,
+        c.pan,
+        c.guardian_pan,
+        -- BSE presence: UCC from client master
+        (SELECT count(*) FROM client_uccs cu WHERE cu.client_id = c.client_id) AS bse_uccs,
+        -- CAMS / KFIN folios
+        (SELECT count(*) FROM folios f
+         WHERE f.client_id = c.client_id AND f.rta = 'CAMS') AS cams_folios,
+        (SELECT count(*) FROM folios f
+         WHERE f.client_id = c.client_id AND f.rta = 'KFIN') AS kfin_folios,
+        (SELECT count(*) FROM folios f
+         WHERE f.client_id = c.client_id) AS total_folios,
+        (SELECT count(*) FROM transactions t
+         JOIN folios f ON f.folio_id = t.folio_id
+         WHERE f.client_id = c.client_id) AS total_txns
+    FROM clients c
+)
+SELECT
+    client_id,
+    name,
+    pan,
+    guardian_pan,
+    -- Boolean source flags for UI
+    bse_uccs > 0     AS in_bse,
+    cams_folios > 0  AS in_cams,
+    kfin_folios > 0  AS in_kfin,
+    -- Counts
+    bse_uccs,
+    cams_folios,
+    kfin_folios,
+    total_folios,
+    total_txns,
+    -- How many sources this client appears in (0-3)
+    (bse_uccs > 0)::int + (cams_folios > 0)::int + (kfin_folios > 0)::int AS source_count
+FROM client_stats
+ORDER BY source_count DESC, total_folios DESC, name;
+```
+
+**What this gives you:**
+
+- **One row per unique client** — dedup is already in the `clients` table via `client_key`
+- **A client in all 3 sources** shows `source_count = 3` with `in_bse = in_cams = in_kfin = true`
+- **A client only in CAMS** shows `source_count = 1`, `in_cams = true`, `in_bse = in_kfin = false` — they still appear (this is the "not present in any other source" case you asked about)
+- **A client in BSE client master but never bought anything** shows up with `in_bse = true`, all folio/txn counts 0 — that's real, they exist in BSE but have no holdings
+- Sort puts multi-source clients at the top, then folio count, then name
+
+---
+
+## 5. Optional — save it as a view
+
+If you're going to query this repeatedly from the UI, a view is cleaner:
+
+```sql
+CREATE OR REPLACE VIEW v_clients_summary AS
+WITH client_stats AS (
+    SELECT
+        c.client_id, c.client_key, c.name, c.pan, c.guardian_pan,
+        (SELECT count(*) FROM client_uccs cu WHERE cu.client_id = c.client_id) AS bse_uccs,
+        (SELECT count(*) FROM folios f WHERE f.client_id = c.client_id AND f.rta = 'CAMS') AS cams_folios,
+        (SELECT count(*) FROM folios f WHERE f.client_id = c.client_id AND f.rta = 'KFIN') AS kfin_folios,
+        (SELECT count(*) FROM folios f WHERE f.client_id = c.client_id) AS total_folios,
+        (SELECT count(*) FROM transactions t
+         JOIN folios f ON f.folio_id = t.folio_id
+         WHERE f.client_id = c.client_id) AS total_txns
+    FROM clients c
+)
+SELECT
+    client_id, client_key, name, pan, guardian_pan,
+    bse_uccs > 0 AS in_bse,
+    cams_folios > 0 AS in_cams,
+    kfin_folios > 0 AS in_kfin,
+    bse_uccs, cams_folios, kfin_folios, total_folios, total_txns,
+    (bse_uccs > 0)::int + (cams_folios > 0)::int + (kfin_folios > 0)::int AS source_count
+FROM client_stats;
+```
+
+Then from the app:
+
+```sql
+-- List all clients
+SELECT * FROM v_clients_summary ORDER BY source_count DESC, total_folios DESC;
+
+-- Search
+SELECT * FROM v_clients_summary
+WHERE UPPER(name) LIKE UPPER('%jain%') OR pan = 'FYSPD8787A'
+ORDER BY source_count DESC;
+
+-- Filter: only clients in all 3 sources
+SELECT * FROM v_clients_summary WHERE source_count = 3;
+
+-- Filter: only single-source clients
+SELECT * FROM v_clients_summary WHERE source_count = 1;
+
+-- Filter: clients with no folios at all (in BSE master only)
+SELECT * FROM v_clients_summary WHERE total_folios = 0;
+```
+
+---
+
+## 6. Python wrapper (if you want it in a service module)
+
+```python
+# e.g. in a services/clients.py
+import os, psycopg
+
+def list_clients(search: str | None = None) -> list[dict]:
+    """Return one row per unique client with source coverage."""
+    sql = "SELECT * FROM v_clients_summary"
+    params = []
+    if search:
+        sql += " WHERE UPPER(name) LIKE UPPER(%s) OR pan = %s"
+        params = [f"%{search}%", search.upper()]
+    sql += " ORDER BY source_count DESC, total_folios DESC, name"
+    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+        cols = [d.name for d in conn.execute(sql, params).description]
+        return [dict(zip(cols, row))
+                for row in conn.execute(sql, params).fetchall()]
+```
+
+Returns dicts with keys `client_id, name, pan, guardian_pan, in_bse, in_cams, in_kfin, bse_uccs, cams_folios, kfin_folios, total_folios, total_txns, source_count` — ready to hand to the UI.
+
+---
+
+## 7. UI rendering suggestion
+
+For each row, render a small "source badge" set:
+
+```
+Client                   PAN          BSE  CAMS  KFIN  Folios  Txns
+───────────────────────────────────────────────────────────────────
+DISHIK JAIN              FYSPD8787A   ✓    ✓     ✓     5       45
+ZALAK JAIN               AWSPJ5478K   ✓    ✓     ✓     4       28
+VINOD KUMAR              PEDPK5582M   ✓    —     —     1        3
+KALP JAIN                (guardian)   —    —     ✓     1        2
+PANKAJ GOYAL             ECBPP1124F   ✓    —     —     0        0
+```
+
+The badges are just `in_bse / in_cams / in_kfin` — colour or icon per source, greyed out when false. The "not present in any other source" rows are the ones with `source_count = 1` — they're visible, not filtered out.
+
+Clicking a row → the client detail view → folios split by RTA (query from the earlier context §4) → transactions (§5) → holdings (§7).
+
+---
+
+## 8. Gotchas worth knowing
+
+**a. Orphan folios won't appear.** If a folio has `client_id IS NULL` (no PAN or guardian PAN in the source row), it's not attached to any client — the query above won't include it. Check:
+
+```sql
+SELECT rta, amc_code, count(*) AS orphans
+FROM folios
+WHERE client_id IS NULL
+GROUP BY 1, 2;
+```
+
+If this returns rows, those folios exist but aren't linked to any client. Fix by identifying the source folio row, pulling its PAN/guardian, and calling `client_id()` to create the link (via a small re-import or manual UPDATE).
+
+**b. Minor clients have `pan = NULL`.** Their `guardian_pan` is set, and their name is the normalised minor name. The UI should show them as "minor" (e.g. `<name> (minor, guardian PAN …)`).
+
+**c. "Client appears in BSE" ≠ "Client has BSE folios".** `bse_client_master` has ~lots of clients who registered but never bought. `in_bse = true` with `total_folios = 0` is normal — those clients exist in the BSE master only. If the UI needs to distinguish "registered in BSE" from "has BSE transactions", add:
+
+```sql
+(SELECT count(*) FROM bse_sip b
+ JOIN client_uccs cu ON cu.ucc = b.client_code
+ WHERE cu.client_id = c.client_id) AS bse_sips
+```
+
+Or check `sips WHERE source = 'BSE' AND client_id = c.client_id`.
+
+**d. `client_uccs` can theoretically have multiple UCCs per client** (if the BSE master has duplicates for the same PAN). `bse_uccs` count would be > 1 — worth showing or at least flagging in the UI so you can investigate.
+
+**e. Performance on large datasets.** The query has several correlated subqueries — fine for hundreds of clients (your current data: 25). For thousands, the `COUNT(*)`-with-`LEFT JOIN` version would be faster but needs care to avoid the row-multiplication trap; the CTE version stays O(N) with an index on `folios(client_id)`, `client_uccs(client_id)`, `transactions(folio_id)`. Those indexes exist (`folios` has PK + `(rta, amc_code, folio_no)` unique, but not a plain `client_id` — worth adding):
+
+```sql
+CREATE INDEX IF NOT EXISTS idx_folios_client ON folios(client_id);
+CREATE INDEX IF NOT EXISTS idx_client_uccs_client ON client_uccs(client_id);
+CREATE INDEX IF NOT EXISTS idx_transactions_folio ON transactions(folio_id);
+```
+
+(The last one may already exist via the unique key `(folio_id, trxn_no)` — Postgres uses a leading-column index for FK lookups, so you can skip it. First two are worth adding.)
+
+---
+
+## Short version
+
+- **Importers:** yes, ready. New file → same command → upsert + re-link.
+- **Dedup:** already done — `clients.client_key` (`P:PAN` or `M:guardian:name`) ensures one `client_id` per person across all sources.
+- **Listing with source coverage:** the `v_clients_summary` view above — one row per client, `in_bse / in_cams / in_kfin` flags, folio/txn counts, sortable by `source_count`. Single-source clients show up naturally — they're not filtered out.

@@ -1,6 +1,12 @@
-0. Nav Downloading, saving as a text, syncing to the data and mapping the Nav to the scheme/ folio itself
+
 1. AUM and Brokerage uploading and linking to the Folio and that user
-2. minor proper fixing
+2. minor ucc proper fixing and mapping to the guard.
 3. Auto Downloading and syncing of the Nav and the Cams and karvy data
 4. calculating the Current Value and invested value total units - based on the transactions file only
-5.
+5. Calculate the total Number of units and invested amount
+
+
+
+Done
+0.  Nav Downloading, saving as a text, syncing to the data and mapping the Nav to the scheme/ folio itself
+1. Ability to download of the Nav data on demand

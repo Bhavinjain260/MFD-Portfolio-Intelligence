@@ -326,6 +326,51 @@ def link_all(cur):
         WHERE s.source = m.src AND s.regn_no = m.regn_no
           AND (s.client_id IS NULL OR s.folio_id IS NULL OR s.scheme_id IS NULL)""")
 
+    # ── KFin source-table folio_id backfill ──────────────────────────
+    # KFin's mfsd243/205/203 importers use find_folio() (returns None
+    # when the folio doesn't exist yet) instead of folio_id() (creates
+    # placeholder). If those files arrive before mfsd211 (folio master),
+    # their folio_id stays NULL. These passes fill it once the master
+    # lands — matched on (rta, amc_code, folio_no), unique in folios
+    # so at most one match per row. Idempotent — only fills NULLs.
+
+    # KFin SIPs -> unified `sips` table backfill (kfin_mfsd243_sip has no
+    # folio_id column; its raw folio is text, so link via the folios table
+    # and fill the sips row that load_mfsd243 created).
+    cur.execute("""UPDATE sips s
+        SET folio_id  = COALESCE(s.folio_id,  f.folio_id),
+            client_id = COALESCE(s.client_id, f.client_id)
+        FROM kfin_mfsd243_sip k
+        JOIN folios f
+          ON f.rta = 'KFIN'
+         AND f.amc_code = UPPER(TRIM(k.fund_code))
+         AND f.folio_no = TRIM(SPLIT_PART(UPPER(k.folio), '/', 1))
+        WHERE s.source = 'KFIN:' || UPPER(TRIM(k.fund_code))
+          AND s.regn_no = k.reg_slno
+          AND (s.folio_id IS NULL OR s.client_id IS NULL)
+          AND COALESCE(k.folio, '') <> ''
+          AND COALESCE(k.fund_code, '') <> ''""")
+
+    # KFin brokerage (mfsd205)
+    cur.execute("""UPDATE kfin_mfsd205_brokerage b SET folio_id = f.folio_id
+        FROM folios f
+        WHERE b.folio_id IS NULL
+          AND f.rta = 'KFIN'
+          AND f.amc_code = UPPER(TRIM(b.fund))
+          AND f.folio_no = TRIM(SPLIT_PART(UPPER(b.account_number), '/', 1))
+          AND COALESCE(b.account_number, '') <> ''
+          AND COALESCE(b.fund, '') <> ''""")
+
+    # KFin AUM (mfsd203)
+    cur.execute("""UPDATE kfin_mfsd203_aum a SET folio_id = f.folio_id
+        FROM folios f
+        WHERE a.folio_id IS NULL
+          AND f.rta = 'KFIN'
+          AND f.amc_code = UPPER(TRIM(a.fund))
+          AND f.folio_no = TRIM(SPLIT_PART(UPPER(a.folio_number), '/', 1))
+          AND COALESCE(a.folio_number, '') <> ''
+          AND COALESCE(a.fund, '') <> ''""")
+
     # KFin sips <- BSE sips
     cur.execute("""UPDATE sips s SET
           client_id = COALESCE(s.client_id, m.client_id),

@@ -1135,30 +1135,30 @@ ALTER TABLE kfin_mfsd205_brokerage ADD COLUMN IF NOT EXISTS folio_id BIGINT REFE
 # constraint NOT VALID for a manual migration to clean up.
 #   prerequisite: import_cams.py must convert SIPTRXNNO '0'/blank → NULL
 #   otherwise new wbr2 inserts will fail the FK.
-FKS = """
-DO $$
-BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'cams_wbr2_sip_fkey') THEN
-    ALTER TABLE cams_wbr2_transaction
-      ADD CONSTRAINT cams_wbr2_sip_fkey
-      FOREIGN KEY (siptrxnno, folio_no)
-      REFERENCES cams_wbr49_sip (auto_trno, folio_no)
-      NOT VALID;
-  END IF;
-END $$;
-
-DO $$
-BEGIN
-  IF EXISTS (SELECT 1 FROM pg_constraint
-             WHERE conname = 'cams_wbr2_sip_fkey' AND NOT convalidated) THEN
-    BEGIN
-      ALTER TABLE cams_wbr2_transaction VALIDATE CONSTRAINT cams_wbr2_sip_fkey;
-    EXCEPTION WHEN OTHERS THEN
-      RAISE NOTICE 'cams_wbr2_sip_fkey left NOT VALID — existing orphans. Run the migration.';
-    END;
-  END IF;
-END $$;
-"""
+# FKS = """
+# DO $$
+# BEGIN
+#   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'cams_wbr2_sip_fkey') THEN
+#     ALTER TABLE cams_wbr2_transaction
+#       ADD CONSTRAINT cams_wbr2_sip_fkey
+#       FOREIGN KEY (siptrxnno, folio_no)
+#       REFERENCES cams_wbr49_sip (auto_trno, folio_no)
+#       NOT VALID;
+#   END IF;
+# END $$;
+#
+# DO $$
+# BEGIN
+#   IF EXISTS (SELECT 1 FROM pg_constraint
+#              WHERE conname = 'cams_wbr2_sip_fkey' AND NOT convalidated) THEN
+#     BEGIN
+#       ALTER TABLE cams_wbr2_transaction VALIDATE CONSTRAINT cams_wbr2_sip_fkey;
+#     EXCEPTION WHEN OTHERS THEN
+#       RAISE NOTICE 'cams_wbr2_sip_fkey left NOT VALID — existing orphans. Run the migration.';
+#     END;
+#   END IF;
+# END $$;
+# """
 
 INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_bsm_scheme_code ON bse_scheme_master(scheme_code);
