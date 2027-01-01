@@ -704,25 +704,41 @@ def _consume_fifo(lots, sell_units, sell_date, sell_rate, meta=None) -> list[Mat
 
 
 def _replay_group(df: pd.DataFrame, meta: dict) -> tuple[list[Lot], list[Match]]:
-    lots, matches = [], []
-    # same day: purchases before redemptions
-    df = df.sort_values(["trade_date", "signed_units", "txn_id"],
-                        ascending=[True, False, True])
+    """
+    Replay FIFO over one (folio, scheme) transaction group.
+    Returns (remaining_lots, realized_matches).
+    Remaining lots are the source for the what-if redemption calculator.
+    """
+    lots: list[Lot] = []
+    matches: list[Match] = []
+
+    df = df.sort_values(["trade_date", "txn_id"])
     for _, row in df.iterrows():
         d = _parse_date(row["trade_date"])
-        su = row["signed_units"]
-        if d is None or pd.isna(su) or abs(float(su)) < 1e-9:
+        if d is None:
             continue
-        su = float(su)
-        nav, amt = row.get("txn_nav"), row.get("amount")
-        if pd.notna(nav) and float(nav) > 0:
-            rate = float(nav)
-        else:
-            rate = abs(float(amt)) / abs(su) if pd.notna(amt) else 0.0
+        su = float(row["signed_units"] or 0)
+        if abs(su) < 1e-9:
+            continue
+
+        rate = None
+        nav = row.get("nav")
+        if nav is not None and pd.notna(nav):
+            try:
+                r = float(nav)
+                if r > 0 and pd.notna(r):
+                    rate = r
+            except (TypeError, ValueError):
+                pass
+        if rate is None:
+            amt = abs(float(row.get("amount") or 0))
+            rate = amt / abs(su) if su else 0.0
+
         if su > 0:
-            lots.append(Lot(d, rate, su))
+            lots.append(Lot(buy_date=d, rate=rate, remaining_units=su))
         else:
-            matches.extend(_consume_fifo(lots, -su, d, rate, meta))
+            matches.extend(_consume_fifo(lots, abs(su), d, rate, meta))
+
     return lots, matches
 
 
@@ -971,4 +987,513 @@ def get_capital_gains_view(client_id: int, fy_label: str = "All time",
         "lots": [{**m, "Buy Date": _fmt_date(m["Buy Date"]),
                   "Sell Date": _fmt_date(m["Sell Date"])} for m in data["matches"]],
         "unlinked": data["unlinked"],
+    }
+
+
+# ══════════════════════════════════════════════════════════════
+# INTERNAL — fetch all matches for a client (for marginal tax)
+# ══════════════════════════════════════════════════════════════
+def _fetch_client_matches(client_id: int, as_of: date) -> list[Match]:
+    """Replay FIFO for every (folio, scheme) of the client up to `as_of`."""
+    with _conn() as conn, conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            SELECT txn_id, folio_id, scheme_id, trade_date, signed_units,
+                   txn_nav, amount, rta, folio_no, product_code, txn_type
+            FROM v_transactions_signed
+            WHERE client_id = %s AND trade_date <= %s
+        """, (client_id, as_of))
+        rows = cur.fetchall()
+
+    if not rows:
+        return []
+
+    df = pd.DataFrame(rows)
+    df = df.dropna(subset=["scheme_id"])
+    if df.empty:
+        return []
+
+    meta_map = _get_scheme_meta(sorted({int(s) for s in df["scheme_id"]}))
+    matches: list[Match] = []
+
+    for (folio_id, sid), grp in df.groupby(["folio_id", "scheme_id"]):
+        info = meta_map.get(int(sid), {})
+        name = info.get("scheme_name") or ""
+        isin = info.get("isin") or ""
+        fmv = info.get("fmv_2018")
+        meta = {
+            "folio_id": int(folio_id) if folio_id is not None and not pd.isna(folio_id) else 0,
+            "scheme_id": int(sid),
+            "scheme_name": name,
+            "isin": isin,
+            "folio_no": str(grp["folio_no"].iloc[0] or ""),
+            "rta": str(grp["rta"].iloc[0] or ""),
+            "tax_category": CATEGORY_OVERRIDES.get(isin)
+                            or classify_tax_category(info.get("category"), name),
+            "fmv_2018": float(fmv) if fmv is not None else None,
+        }
+        _, found = _replay_group(grp, meta)
+        matches.extend(found)
+
+    return matches
+
+
+# ══════════════════════════════════════════════════════════════
+# WHAT-IF — HYPOTHETICAL REDEMPTION
+# ══════════════════════════════════════════════════════════════
+def compute_hypothetical_redemption(
+    client_id: int,
+    scheme_id: int,
+    folio_id: Optional[int] = None,
+    mode: str = "full",
+    units: Optional[float] = None,
+    amount: Optional[float] = None,
+    as_of_date: Optional[date] = None,
+) -> dict:
+    """
+    What-if: what capital gain / tax would result if the client redeemed
+    some units of `scheme_id` today?
+
+    Parameters
+    ----------
+    client_id    : client whose holdings to evaluate
+    scheme_id    : scheme to redeem from
+    folio_id     : specific folio, or None for "all folios"
+                   (global FIFO across the scheme's lots sorted by buy_date)
+    mode         : "full" | "units" | "amount"
+    units        : required when mode="units"
+    amount       : required when mode="amount"
+    as_of_date   : valuation date; default today
+
+    Tax summary
+    -----------
+    `marginal_tax` = (current FY tax WITH this redemption) −
+                     (current FY tax WITHOUT this redemption),
+    including per-FY set-off and equity LTCG exemption.
+    So if the client has ₹50k STCL unused and the what-if produces
+    ₹30k STCG, marginal_tax = 0 (loss absorbs the gain). If exemption
+    already used up in the FY, marginal_tax reflects the true extra.
+    """
+    as_of = as_of_date or date.today()
+    current_fy = _fy_start(as_of)
+
+    # ── 1. Current NAV ─────────────────────────────────────
+    with _conn() as conn, conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            SELECT nav, nav_date
+            FROM nav
+            WHERE scheme_id = %s AND nav_date <= %s
+            ORDER BY nav_date DESC LIMIT 1
+        """, (scheme_id, as_of))
+        nav_row = cur.fetchone()
+
+    if not nav_row or nav_row["nav"] is None:
+        return {"ok": False, "error": f"No NAV available for scheme {scheme_id}"}
+
+    current_nav = float(nav_row["nav"])
+    nav_date = nav_row["nav_date"]
+
+    # ── 2. Transaction history for this (client, scheme) ──
+    with _conn() as conn, conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            SELECT txn_id, folio_id, scheme_id, trade_date, signed_units,
+                   txn_nav, amount, rta, folio_no, product_code, txn_type
+            FROM v_transactions_signed
+            WHERE client_id = %s AND scheme_id = %s AND trade_date <= %s
+            ORDER BY trade_date, txn_id
+        """, (client_id, scheme_id, as_of))
+        rows = cur.fetchall()
+
+    if not rows:
+        return {"ok": False, "error": "No transactions found for this scheme"}
+
+    df = pd.DataFrame(rows)
+    meta_map = _get_scheme_meta([scheme_id])
+    info = meta_map.get(scheme_id, {})
+    scheme_name = info.get("scheme_name") or f"Scheme {scheme_id}"
+    isin = info.get("isin") or ""
+    fmv = info.get("fmv_2018")
+    tax_cat = CATEGORY_OVERRIDES.get(isin) or classify_tax_category(
+        info.get("category"), scheme_name
+    )
+
+    # ── 3. Replay FIFO per folio → remaining lots ──────────
+    lots_by_folio: dict[int, list[Lot]] = {}
+    folio_meta: dict[int, dict] = {}
+
+    for folio_key, grp in df.groupby("folio_id"):
+        fid = int(folio_key) if folio_key is not None and not pd.isna(folio_key) else 0
+        meta = {
+            "folio_id": fid,
+            "scheme_id": scheme_id,
+            "scheme_name": scheme_name,
+            "isin": isin,
+            "folio_no": str(grp["folio_no"].iloc[0] or ""),
+            "rta": str(grp["rta"].iloc[0] or ""),
+            "tax_category": tax_cat,
+            "fmv_2018": float(fmv) if fmv is not None else None,
+        }
+        lots, _ = _replay_group(grp, meta)
+        if lots and any(l.remaining_units > 1e-9 for l in lots):
+            lots_by_folio[fid] = lots
+            folio_meta[fid] = meta
+
+    if not lots_by_folio:
+        return {"ok": False, "error": "No remaining units in this scheme"}
+
+    # ── 4. Scope: specific folio or all folios ─────────────
+    if folio_id is not None:
+        if folio_id not in lots_by_folio:
+            return {"ok": False, "error": f"Folio {folio_id} has no units of this scheme"}
+        scope_lots = {folio_id: lots_by_folio[folio_id]}
+    else:
+        scope_lots = lots_by_folio
+
+    total_available = sum(
+        lot.remaining_units for lots in scope_lots.values() for lot in lots
+    )
+    if total_available <= 1e-9:
+        return {"ok": False, "error": "No units available to redeem"}
+
+    # ── 5. Units to redeem ─────────────────────────────────
+    if mode == "full":
+        units_to_redeem = total_available
+    elif mode == "units":
+        if units is None or units <= 0:
+            return {"ok": False, "error": "Enter positive units"}
+        units_to_redeem = min(float(units), total_available)
+    elif mode == "amount":
+        if amount is None or amount <= 0:
+            return {"ok": False, "error": "Enter positive amount"}
+        units_to_redeem = min(round(float(amount) / current_nav, 4), total_available)
+    else:
+        return {"ok": False, "error": f"Unknown mode: {mode}"}
+
+    if units_to_redeem <= 1e-9:
+        return {"ok": False, "error": "Nothing to redeem"}
+
+    # ── 6. Consume lots FIFO (oldest buy_date first) ───────
+    flat_lots: list[tuple[int, Lot]] = [
+        (fid, lot) for fid, lots in scope_lots.items() for lot in lots
+    ]
+    flat_lots.sort(key=lambda x: x[1].buy_date)
+
+    matches: list[Match] = []
+    remaining = units_to_redeem
+    for fid, lot in flat_lots:
+        if remaining <= 1e-9:
+            break
+        if lot.remaining_units <= 1e-9:
+            continue
+        take = min(lot.remaining_units, remaining)
+        meta = folio_meta[fid]
+        m = Match(
+            buy_date=lot.buy_date,
+            buy_rate=lot.rate,
+            sell_date=as_of,
+            sell_rate=current_nav,
+            units=take,
+            folio_id=meta["folio_id"],
+            scheme_id=meta["scheme_id"],
+            scheme_name=meta["scheme_name"],
+            isin=meta["isin"],
+            folio_no=meta["folio_no"],
+            rta=meta["rta"],
+            tax_category=meta["tax_category"],
+            fmv_2018=meta["fmv_2018"],
+        )
+        matches.append(m)
+        remaining -= take
+
+    # ── 7. Gains in isolation ──────────────────────────────
+    proceeds = sum(m.proceeds for m in matches)
+    cost = sum(m.cost for m in matches)
+    gain_iso = sum(m.gain for m in matches)
+    stcg_iso = sum(m.gain for m in matches if not m.is_ltcg)
+    ltcg_iso = sum(m.gain for m in matches if m.is_ltcg)
+
+    # ── 8. Marginal tax — current FY with vs without this redemption ──
+    realized = _fetch_client_matches(client_id, as_of)
+    fy_realized = [m for m in realized if _fy_start(m.sell_date) == current_fy]
+
+    r_without = _tax_one_fy(current_fy, fy_realized)
+    r_with = _tax_one_fy(current_fy, fy_realized + matches)
+
+    base_without = sum(r_without["tax"].values())
+    base_with = sum(r_with["tax"].values())
+    marginal_base = base_with - base_without
+    marginal_tax = marginal_base * (1 + CESS_RATE)
+    marginal_cess = marginal_base * CESS_RATE
+    exemption_change = r_with["exemption_used"] - r_without["exemption_used"]
+
+    summary = {
+        "total_proceeds":   round(proceeds, 2),
+        "total_cost":       round(cost, 2),
+        "total_gain":       round(gain_iso, 2),
+        "stcg_gain":        round(stcg_iso, 2),
+        "ltcg_gain":        round(ltcg_iso, 2),
+        "marginal_tax":     round(marginal_tax, 2),
+        "marginal_tax_base": round(marginal_base, 2),
+        "marginal_cess":    round(marginal_cess, 2),
+        "exemption_change": round(exemption_change, 2),
+        "current_fy":       _fy_label(current_fy),
+    }
+
+    # ── 9. Per-folio breakdown ─────────────────────────────
+    by_folio: dict[int, dict] = {}
+    for m in matches:
+        fid = m.folio_id or 0
+        bucket = by_folio.setdefault(fid, {
+            "Folio": m.folio_no, "RTA": m.rta,
+            "Units": 0.0, "Cost": 0.0, "Proceeds": 0.0, "Gain": 0.0,
+            "STCG Gain": 0.0, "LTCG Gain": 0.0,
+        })
+        bucket["Units"] += m.units
+        bucket["Cost"] += m.cost
+        bucket["Proceeds"] += m.proceeds
+        bucket["Gain"] += m.gain
+        bucket["STCG Gain" if not m.is_ltcg else "LTCG Gain"] += m.gain
+
+    by_folio_rows = []
+    for fid, b in by_folio.items():
+        b["Units"] = round(b["Units"], 4)
+        b["Cost"] = round(b["Cost"], 2)
+        b["Proceeds"] = round(b["Proceeds"], 2)
+        b["Gain"] = round(b["Gain"], 2)
+        b["STCG Gain"] = round(b["STCG Gain"], 2)
+        b["LTCG Gain"] = round(b["LTCG Gain"], 2)
+        by_folio_rows.append({"folio_id": fid, **b})
+    by_folio_rows.sort(key=lambda x: x["Gain"], reverse=True)
+
+    # ── 10. Match records ──────────────────────────────────
+    match_records = [{
+        "Scheme":       m.scheme_name,
+        "Folio":        m.folio_no,
+        "RTA":          m.rta,
+        "Buy Date":     m.buy_date,
+        "Buy Rate":     round(m.buy_rate, 4),
+        "Sell Date":    m.sell_date,
+        "Sell Rate":    round(m.sell_rate, 4),
+        "Units":        round(m.units, 4),
+        "Holding Days": m.holding_days,
+        "Cost":         round(m.cost, 2),
+        "Proceeds":     round(m.proceeds, 2),
+        "Gain":         round(m.gain, 2),
+        "Taxable Gain": round(m.taxable_gain, 2),
+        "STCG/LTCG":    "LTCG" if m.is_ltcg else "STCG",
+        "Tax Category": m.tax_category.title(),
+        "Rate %":       round(m.rate * 100, 2),
+    } for m in matches]
+
+    return {
+        "ok": True,
+        "error": None,
+        "current_nav": current_nav,
+        "nav_date": nav_date,
+        "total_units_available": round(total_available, 4),
+        "units_to_redeem": round(units_to_redeem, 4),
+        "matches": match_records,
+        "by_folio": by_folio_rows,
+        "summary": summary,
+        "scheme_name": scheme_name,
+    }
+
+# ══════════════════════════════════════════════════════════════
+# WHAT-IF — "IF YOU HADN'T REDEEMED"
+# ══════════════════════════════════════════════════════════════
+def compute_hypothetical_no_redemption(
+    client_id: int,
+    fy_label: str = "All time",
+    scheme_id: Optional[int] = None,
+    as_of_date: Optional[date] = None,
+) -> dict:
+    """
+    What-if: what if you hadn't redeemed — what would those units be worth today?
+
+    For every realized redemption in the FY window (and scheme filter), look
+    up the scheme's current NAV. If those units were still held:
+      - held_value_today = units × current_nav
+      - proceeds         = units × sell_rate (what you actually got)
+      - opportunity      = held_value_today − proceeds
+                           (+ = better to have held; − = you sold at a good price)
+
+    Portfolio-level:
+      - actual_portfolio_value        = current value of remaining holdings
+      - counterfactual_portfolio_value = actual + sum(held_value_today)
+      - delta_portfolio                = counterfactual − actual − total_proceeds
+
+    The FY filter applies to `sell_date` of each redemption.
+    """
+    as_of = as_of_date or date.today()
+    start, end = _fy_range(fy_label)
+    end = min(end or date.max, as_of)
+
+    # ── 1. Realized matches for the client, up to `end` ────
+    all_matches = _fetch_client_matches(client_id, as_of)
+
+    matches: list[Match] = []
+    for m in all_matches:
+        if m.shortfall:
+            continue
+        if start is not None and m.sell_date < start:
+            continue
+        if m.sell_date > end:
+            continue
+        if scheme_id is not None and m.scheme_id != scheme_id:
+            continue
+        matches.append(m)
+
+    if not matches:
+        return {
+            "ok": True,
+            "matches": [],
+            "by_scheme": [],
+            "summary": {
+                "total_units_redeemed": 0.0,
+                "total_proceeds": 0.0,
+                "total_cost": 0.0,
+                "total_realized_gain": 0.0,
+                "total_held_value_today": 0.0,
+                "total_opportunity": 0.0,
+                "total_opportunity_pct": None,
+                "actual_portfolio_value": 0.0,
+                "counterfactual_portfolio_value": 0.0,
+                "delta_portfolio": 0.0,
+                "unpriced_units": 0.0,
+                "unpriced_proceeds": 0.0,
+            },
+        }
+
+    # ── 2. Current NAV per scheme involved ─────────────────
+    scheme_ids = sorted({m.scheme_id for m in matches if m.scheme_id})
+    nav_map: dict[int, tuple[float, date]] = {}
+    if scheme_ids:
+        with _conn() as conn, conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("""
+                SELECT DISTINCT ON (scheme_id) scheme_id, nav, nav_date
+                FROM nav
+                WHERE scheme_id = ANY(%s) AND nav_date <= %s
+                ORDER BY scheme_id, nav_date DESC
+            """, (scheme_ids, as_of))
+            for r in cur.fetchall():
+                nav_map[int(r["scheme_id"])] = (float(r["nav"]), r["nav_date"])
+
+    # ── 3. Per-match enrichment ────────────────────────────
+    enriched = []
+    for m in matches:
+        nav_info = nav_map.get(m.scheme_id) if m.scheme_id else None
+        if nav_info is None:
+            cur_nav = cur_nav_date = None
+            held_value = opportunity = opportunity_pct = None
+        else:
+            cur_nav, cur_nav_date = nav_info
+            held_value = m.units * cur_nav
+            opportunity = held_value - m.proceeds
+            opportunity_pct = (
+                (opportunity / m.proceeds * 100) if m.proceeds > 0 else None
+            )
+
+        enriched.append({
+            "Scheme":            m.scheme_name,
+            "Folio":             m.folio_no,
+            "RTA":               m.rta,
+            "Buy Date":          m.buy_date,
+            "Buy Rate":          round(m.buy_rate, 4),
+            "Sell Date":         m.sell_date,
+            "Sell Rate":         round(m.sell_rate, 4),
+            "Units":             round(m.units, 4),
+            "Cost":              round(m.cost, 2),
+            "Proceeds":          round(m.proceeds, 2),
+            "Realized Gain":     round(m.gain, 2),
+            "Current NAV":       round(cur_nav, 4) if cur_nav is not None else None,
+            "Current NAV Date":  cur_nav_date,
+            "Held Value Today":  round(held_value, 2) if held_value is not None else None,
+            "Opportunity":       round(opportunity, 2) if opportunity is not None else None,
+            "Opportunity %":     round(opportunity_pct, 2) if opportunity_pct is not None else None,
+            "STCG/LTCG":         "LTCG" if m.is_ltcg else "STCG",
+        })
+
+    # ── 4. Totals ──────────────────────────────────────────
+    total_units       = sum(m.units for m in matches)
+    total_proceeds    = sum(m.proceeds for m in matches)
+    total_cost        = sum(m.cost for m in matches)
+    total_realized_g  = sum(m.gain for m in matches)
+
+    priced   = [m for m in matches if m.scheme_id in nav_map]
+    unpriced = [m for m in matches if m.scheme_id not in nav_map]
+
+    total_held_today   = sum(m.units * nav_map[m.scheme_id][0] for m in priced)
+    total_opportunity  = total_held_today - sum(m.proceeds for m in priced)
+    total_opportunity_pct = (
+        (total_opportunity / total_proceeds * 100) if total_proceeds > 0 else None
+    )
+
+    # ── 5. Actual portfolio value from v_client_holdings ───
+    with _conn() as conn, conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            SELECT COALESCE(SUM(current_value), 0) AS total
+            FROM v_client_holdings WHERE client_id = %s
+        """, (client_id,))
+        row = cur.fetchone()
+        actual_portfolio_value = float(row["total"]) if row else 0.0
+
+    counterfactual_portfolio_value = actual_portfolio_value + total_held_today
+    delta_portfolio = (
+        counterfactual_portfolio_value
+        - actual_portfolio_value
+        - total_proceeds
+    )
+
+    summary = {
+        "total_units_redeemed":          round(total_units, 4),
+        "total_proceeds":                round(total_proceeds, 2),
+        "total_cost":                    round(total_cost, 2),
+        "total_realized_gain":           round(total_realized_g, 2),
+        "total_held_value_today":        round(total_held_today, 2),
+        "total_opportunity":             round(total_opportunity, 2),
+        "total_opportunity_pct":         round(total_opportunity_pct, 2) if total_opportunity_pct is not None else None,
+        "actual_portfolio_value":        round(actual_portfolio_value, 2),
+        "counterfactual_portfolio_value": round(counterfactual_portfolio_value, 2),
+        "delta_portfolio":               round(delta_portfolio, 2),
+        "unpriced_units":                round(sum(m.units for m in unpriced), 4),
+        "unpriced_proceeds":             round(sum(m.proceeds for m in unpriced), 2),
+    }
+
+    # ── 6. By-scheme aggregation ───────────────────────────
+    by_scheme: dict[int, dict] = {}
+    for m in priced:
+        nav_info = nav_map[m.scheme_id]
+        cur_nav = nav_info[0]
+        held_val = m.units * cur_nav
+        opp = held_val - m.proceeds
+
+        key = m.scheme_id
+        b = by_scheme.setdefault(key, {
+            "Scheme":            m.scheme_name,
+            "ISIN":              m.isin,
+            "Tax Category":      m.tax_category.title(),
+            "Units Redeemed":    0.0,
+            "Proceeds":          0.0,
+            "Held Value Today":  0.0,
+            "Opportunity":       0.0,
+            "Current NAV":       round(cur_nav, 4),
+        })
+        b["Units Redeemed"] += m.units
+        b["Proceeds"] += m.proceeds
+        b["Held Value Today"] += held_val
+        b["Opportunity"] += opp
+
+    by_scheme_list = []
+    for b in by_scheme.values():
+        b["Units Redeemed"] = round(b["Units Redeemed"], 4)
+        b["Proceeds"] = round(b["Proceeds"], 2)
+        b["Held Value Today"] = round(b["Held Value Today"], 2)
+        b["Opportunity"] = round(b["Opportunity"], 2)
+        by_scheme_list.append(b)
+    by_scheme_list.sort(key=lambda x: abs(x["Opportunity"]), reverse=True)
+
+    return {
+        "ok": True,
+        "matches": enriched,
+        "by_scheme": by_scheme_list,
+        "summary": summary,
     }

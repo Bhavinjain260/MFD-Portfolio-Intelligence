@@ -60,7 +60,23 @@ from import_service import (
     relink_all,
 )
 
-from capital_gain_service import available_financial_years, get_capital_gains_view
+from capital_gain_service import (
+    available_financial_years,
+    get_capital_gains_view,
+    compute_hypothetical_redemption,
+    compute_hypothetical_no_redemption,
+)
+from brokerage_service import (
+    get_client_brokerage,
+    get_firm_brokerage,
+    get_client_brokerage_summary,
+    get_firm_brokerage_summary,
+    get_available_brokerage_months,
+    get_brokerage_by_month,
+    get_brokerage_by_rta,
+    get_brokerage_by_amc,
+    get_brokerage_by_client,
+)
 
 
 logging.basicConfig(
@@ -142,6 +158,55 @@ def _cached_transactions(client_id: int) -> list[dict]:
 def _cached_pending_sips(client_id: int) -> list[dict]:
     return get_client_pending_sips(client_id)
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_whatif(client_id: int, scheme_id: int, folio_id,
+                   mode: str, units, amount) -> dict:
+    return compute_hypothetical_redemption(
+        client_id, scheme_id,
+        folio_id=folio_id, mode=mode,
+        units=units, amount=amount,
+    )
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_no_redemption(client_id: int, fy_label: str, scheme_id) -> dict:
+    return compute_hypothetical_no_redemption(
+        client_id, fy_label, scheme_id=scheme_id,
+    )
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_client_brokerage(client_id: int) -> list[dict]:
+    return get_client_brokerage(client_id)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_client_brokerage_summary(client_id: int) -> dict:
+    return get_client_brokerage_summary(client_id)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_firm_brokerage_summary() -> dict:
+    return get_firm_brokerage_summary()
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_brokerage_months(client_id) -> list[str]:
+    return get_available_brokerage_months(client_id=client_id)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_brokerage_by_month(client_id) -> list[dict]:
+    return get_brokerage_by_month(client_id=client_id)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_brokerage_by_amc(client_id) -> list[dict]:
+    return get_brokerage_by_amc(client_id=client_id)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_firm_brokerage(month) -> list[dict]:
+    return get_firm_brokerage(month=month)
+
 
 # ══════════════════════════════════════════════════════════════
 # FORMATTERS
@@ -177,7 +242,7 @@ with st.sidebar:
 
     page = st.radio(
         "Navigate",
-        ["Clients", "Upload"],
+        ["Clients", "Brokerage", "Upload"],
         label_visibility="collapsed",
         key="nav",
     )
@@ -231,6 +296,411 @@ def render_capital_gains(client_id: int) -> None:
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
     if not view["lots"]:
         st.info("No redemptions for this period.")
+
+    # ══════════════════════════════════════════════════════════
+    # WHAT-IF: HYPOTHETICAL REDEMPTION
+    # ══════════════════════════════════════════════════════════
+    st.divider()
+    st.subheader("🔮 What-if: Hypothetical Redemption")
+
+    portfolio_w = _cached_portfolio(client_id)
+    redeeming_schemes = [
+        p for p in portfolio_w
+        if p.get("scheme_id")
+        and p.get("units") is not None
+        and float(p["units"]) > 0.0001
+    ]
+
+    if not redeeming_schemes:
+        st.info("No schemes with units available to redeem.")
+        return
+
+    scheme_map = {
+        f"{p['scheme_name'] or p['product_codes'] or '—'}  ·  "
+        f"{float(p['units']):.4f} units": p["scheme_id"]
+        for p in redeeming_schemes
+    }
+    scheme_label = st.selectbox(
+        "Scheme to redeem",
+        list(scheme_map.keys()),
+        key="whatif_scheme",
+    )
+    scheme_id_w = scheme_map[scheme_label]
+
+    fb_w = _cached_scheme_folios(client_id, scheme_id_w)
+    if len(fb_w) <= 1:
+        folio_id_w = fb_w[0]["folio_id"] if fb_w else None
+        if fb_w:
+            st.caption(
+                f"Folio: {fb_w[0]['rta']} · {fb_w[0]['folio_no']}  ·  "
+                f"{float(fb_w[0]['units'] or 0):.4f} units"
+            )
+    else:
+        folio_opts = {"All folios (FIFO across folios)": None}
+        for f in fb_w:
+            folio_opts[
+                f"{f['rta']} · {f['folio_no']}  ·  "
+                f"{float(f['units'] or 0):.4f} units"
+            ] = f["folio_id"]
+        folio_label = st.selectbox(
+            "Folio", list(folio_opts.keys()), key="whatif_folio",
+        )
+        folio_id_w = folio_opts[folio_label]
+
+    mode_label = st.radio(
+        "Redemption type",
+        ["Full (all units)", "Partial — by units", "Partial — by amount (₹)"],
+        horizontal=True,
+        key="whatif_mode",
+    )
+    mode_map = {
+        "Full (all units)": "full",
+        "Partial — by units": "units",
+        "Partial — by amount (₹)": "amount",
+    }
+    mode_w = mode_map[mode_label]
+
+    units_w = None
+    amount_w = None
+    if mode_w == "units":
+        units_w = st.number_input(
+            "Units to redeem",
+            min_value=0.0, value=0.0, step=1.0,
+            format="%.4f",
+            key="whatif_units",
+        )
+    elif mode_w == "amount":
+        amount_w = st.number_input(
+            "Amount to redeem (₹)",
+            min_value=0.0, value=0.0, step=1000.0,
+            format="%.2f",
+            key="whatif_amount",
+        )
+
+    ready = (
+        mode_w == "full"
+        or (mode_w == "units" and units_w and units_w > 0)
+        or (mode_w == "amount" and amount_w and amount_w > 0)
+    )
+
+    if not ready:
+        st.info("Enter a positive value to calculate.")
+        return
+
+    result = _cached_whatif(
+        client_id, scheme_id_w, folio_id_w,
+        mode_w, units_w, amount_w,
+    )
+
+    if not result.get("ok"):
+        st.error(result.get("error", "Calculation failed"))
+        return
+
+    nav_used = result["current_nav"]
+    nav_date_str = _fmt_date(result["nav_date"])
+
+    st.success(
+        f"Current NAV: **₹{nav_used:.4f}**  ·  as of **{nav_date_str}**  ·  "
+        f"redeeming **{result['units_to_redeem']:.4f}** of "
+        f"**{result['total_units_available']:.4f}** units held"
+    )
+
+    sw = result["summary"]
+
+    wc1, wc2, wc3, wc4 = st.columns(4)
+    wc1.metric("Units Redeemed", f"{result['units_to_redeem']:.4f}")
+    wc2.metric("Est. Proceeds", _fmt_inr(sw.get("total_proceeds", 0)))
+    wc3.metric("Total Gain", _fmt_inr(sw["total_gain"]))
+    wc4.metric("Marginal Tax", _fmt_inr(sw["marginal_tax"]))
+
+    st.caption(
+        f"**Marginal tax** = current FY tax with this redemption − "
+        f"current FY tax without it. Accounts for per-FY set-off and "
+        f"equity LTCG exemption ({sw['current_fy']}). "
+        f"Exemption change: {_fmt_inr(sw['exemption_change'])}. "
+        f"Estimate only — excludes surcharge and rebate."
+    )
+
+    bc1, bc2, bc3, bc4 = st.columns(4)
+    bc1.metric("STCG Gain", _fmt_inr(sw["stcg_gain"]))
+    bc2.metric("LTCG Gain", _fmt_inr(sw["ltcg_gain"]))
+    bc3.metric("Tax Base", _fmt_inr(sw["marginal_tax_base"]))
+    bc4.metric("Cess (4%)", _fmt_inr(sw["marginal_cess"]))
+
+    if len(result["by_folio"]) > 1:
+        st.markdown("**Per-folio breakdown**")
+        st.dataframe(
+            pd.DataFrame(result["by_folio"])
+            .drop(columns=["folio_id"], errors="ignore"),
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Units":     st.column_config.NumberColumn(format="%.4f"),
+                "Cost":      st.column_config.NumberColumn(format="₹ %.2f"),
+                "Proceeds":  st.column_config.NumberColumn(format="₹ %.2f"),
+                "Gain":      st.column_config.NumberColumn(format="₹ %.2f"),
+                "STCG Gain": st.column_config.NumberColumn(format="₹ %.2f"),
+                "LTCG Gain": st.column_config.NumberColumn(format="₹ %.2f"),
+            },
+        )
+
+    st.markdown("**FIFO-matched lots**")
+    whatif_rows = [{
+        "Folio":       m["Folio"],
+        "RTA":         m["RTA"],
+        "Buy Date":    _fmt_date(m["Buy Date"]),
+        "Buy Rate":    m["Buy Rate"],
+        "Sell Date":   _fmt_date(m["Sell Date"]),
+        "Sell Rate":   m["Sell Rate"],
+        "Units":       m["Units"],
+        "Days":        m["Holding Days"],
+        "Cost":        m["Cost"],
+        "Proceeds":    m["Proceeds"],
+        "Gain":        m["Gain"],
+        "Taxable":     m["Taxable Gain"],
+        "Type":        m["STCG/LTCG"],
+        "Rate %":      m["Rate %"],
+    } for m in result["matches"]]
+
+    st.dataframe(
+        pd.DataFrame(whatif_rows),
+        use_container_width=True,
+        hide_index=True,
+        height=min(400, 40 + 35 * len(whatif_rows)),
+        column_config={
+            "Buy Rate":  st.column_config.NumberColumn(format="₹ %.4f"),
+            "Sell Rate": st.column_config.NumberColumn(format="₹ %.4f"),
+            "Units":     st.column_config.NumberColumn(format="%.4f"),
+            "Cost":      st.column_config.NumberColumn(format="₹ %.2f"),
+            "Proceeds":  st.column_config.NumberColumn(format="₹ %.2f"),
+            "Gain":      st.column_config.NumberColumn(format="₹ %.2f"),
+            "Taxable":   st.column_config.NumberColumn(format="₹ %.2f"),
+            "Rate %":    st.column_config.NumberColumn(format="%.2f%%"),
+        },
+    )
+
+    # ══════════════════════════════════════════════════════════
+    # WHAT-IF: "IF YOU HADN'T REDEEMED"
+    # ══════════════════════════════════════════════════════════
+    st.divider()
+    st.subheader("🧮 What-if: If you hadn't redeemed")
+
+    with st.spinner("Computing counterfactual…"):
+        cw = _cached_no_redemption(client_id, fy, scheme_id)
+
+    if not cw["matches"]:
+        st.info("No realized redemptions in this period to evaluate.")
+    else:
+        s = cw["summary"]
+
+        # ── Primary metrics ──
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Units Redeemed", f"{s['total_units_redeemed']:.4f}")
+        k2.metric("Proceeds Received", _fmt_inr(s["total_proceeds"]))
+        k3.metric("Held Value Today", _fmt_inr(s["total_held_value_today"]))
+        opp_color = "normal" if s["total_opportunity"] >= 0 else "inverse"
+        opp_pct = (
+            f"{s['total_opportunity_pct']:+.2f}%"
+            if s["total_opportunity_pct"] is not None else None
+        )
+        k4.metric(
+            "Opportunity",
+            _fmt_inr(s["total_opportunity"]),
+            delta=opp_pct,
+            delta_color=opp_color,
+            help="Positive = holding would have been worth more today. "
+                 "Negative = sale was at a higher NAV than today.",
+        )
+
+        # ── Portfolio-level counterfactual ──
+        p1, p2, p3 = st.columns(3)
+        p1.metric("Actual Portfolio Value", _fmt_inr(s["actual_portfolio_value"]))
+        p2.metric(
+            "If You Had Held",
+            _fmt_inr(s["counterfactual_portfolio_value"]),
+            help="Actual portfolio + value today of units you redeemed",
+        )
+        p3.metric(
+            "Net Difference",
+            _fmt_inr(s["delta_portfolio"]),
+            delta_color="normal" if s["delta_portfolio"] >= 0 else "inverse",
+            help="Counterfactual portfolio − (actual portfolio + proceeds received)",
+        )
+
+        st.caption(
+            "**Held Value Today** = units redeemed × current NAV. "
+            "**Opportunity** = held value today − proceeds you received. "
+            "Positive → better to have held; Negative → good timing to sell. "
+            "Assumes redemption proceeds are not re-invested. "
+            "Current NAV is the latest available ≤ today."
+        )
+
+        if s["unpriced_units"] > 0.01:
+            st.warning(
+                f"⚠️ {s['unpriced_units']:.4f} units "
+                f"(proceeds {_fmt_inr(s['unpriced_proceeds'])}) — no current "
+                f"NAV available for some schemes (delisted?). Excluded from "
+                f"held value and opportunity."
+            )
+
+        # ── Per-scheme summary ──
+        with st.expander("📊 By-scheme opportunity", expanded=False):
+            st.dataframe(
+                pd.DataFrame(cw["by_scheme"]),
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Units Redeemed":    st.column_config.NumberColumn(format="%.4f"),
+                    "Proceeds":          st.column_config.NumberColumn(format="₹ %.2f"),
+                    "Held Value Today":  st.column_config.NumberColumn(format="₹ %.2f"),
+                    "Opportunity":       st.column_config.NumberColumn(format="₹ %.2f"),
+                    "Current NAV":       st.column_config.NumberColumn(format="₹ %.4f"),
+                },
+            )
+
+        # ── Per-lot detail ──
+        st.markdown("#### Per-redemption detail")
+        lot_rows = [{
+            "Scheme":         m["Scheme"],
+            "Folio":          m["Folio"],
+            "RTA":            m["RTA"],
+            "Buy Date":       _fmt_date(m["Buy Date"]),
+            "Buy Rate":       m["Buy Rate"],
+            "Sell Date":      _fmt_date(m["Sell Date"]),
+            "Sell Rate":      m["Sell Rate"],
+            "Units":          m["Units"],
+            "Proceeds":       m["Proceeds"],
+            "Current NAV":    m["Current NAV"],
+            "Held Value Today": m["Held Value Today"],
+            "Opportunity":    m["Opportunity"],
+            "Opportunity %":  m["Opportunity %"],
+            "STCG/LTCG":      m["STCG/LTCG"],
+        } for m in cw["matches"]]
+
+        st.dataframe(
+            pd.DataFrame(lot_rows),
+            use_container_width=True,
+            hide_index=True,
+            height=min(450, 40 + 35 * len(lot_rows)),
+            column_config={
+                "Buy Rate":        st.column_config.NumberColumn(format="₹ %.4f"),
+                "Sell Rate":       st.column_config.NumberColumn(format="₹ %.4f"),
+                "Units":           st.column_config.NumberColumn(format="%.4f"),
+                "Proceeds":        st.column_config.NumberColumn(format="₹ %.2f"),
+                "Current NAV":     st.column_config.NumberColumn(format="₹ %.4f"),
+                "Held Value Today": st.column_config.NumberColumn(format="₹ %.2f"),
+                "Opportunity":     st.column_config.NumberColumn(format="₹ %.2f"),
+                "Opportunity %":   st.column_config.NumberColumn(format="%.2f%%"),
+            },
+        )
+
+def render_client_brokerage(client_id: int) -> None:
+    """Client-level brokerage view."""
+    rows = _cached_client_brokerage(client_id)
+    if not rows:
+        st.info("No brokerage records for this client. "
+                "Upload CAMS WBR77 and KFin MFSD205 files first.")
+        return
+
+    summary = _cached_client_brokerage_summary(client_id)
+
+    # ── Metrics ──
+    mc1, mc2, mc3, mc4 = st.columns(4)
+    mc1.metric("Total Brokerage", _fmt_inr(summary["total_brokerage"]))
+    mc2.metric("Transactions", summary["txn_count"])
+    mc3.metric("CAMS", _fmt_inr(summary["cams_brokerage"]),
+               delta=f"{summary['cams_count']} txns")
+    mc4.metric("KFIN", _fmt_inr(summary["kfin_brokerage"]),
+               delta=f"{summary['kfin_count']} txns")
+
+    if summary["latest_month"]:
+        st.caption(f"Latest month: **{summary['latest_month']}** · "
+                   f"{summary['month_count']} month(s) of data")
+
+    # ── Monthly trend ──
+    monthly = _cached_brokerage_by_month(client_id)
+    if monthly:
+        st.markdown("#### 📈 Monthly Trend")
+        df_monthly = pd.DataFrame(monthly).sort_values("month")
+        st.bar_chart(df_monthly.set_index("month")["brokerage_amount"])
+
+    # ── Scheme-wise breakdown ──
+    st.markdown("#### 📊 Scheme-wise Brokerage")
+    by_scheme: dict[tuple, dict] = {}
+    for r in rows:
+        key = (r["scheme_code"], r["scheme_name"], r["rta"])
+        b = by_scheme.setdefault(key, {
+            "Scheme Code": r["scheme_code"],
+            "Scheme": r["scheme_name"],
+            "RTA": r["rta"],
+            "Transactions": 0,
+            "Brokerage": 0.0,
+        })
+        b["Transactions"] += 1
+        b["Brokerage"] += float(r.get("brokerage_amount") or 0)
+    scheme_df = pd.DataFrame(list(by_scheme.values()))
+    scheme_df = scheme_df.sort_values("Brokerage", ascending=False)
+    st.dataframe(
+        scheme_df,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Brokerage": st.column_config.NumberColumn(format="₹ %.2f"),
+        },
+    )
+
+    # ── Transaction detail ──
+    st.markdown("#### 📜 Transaction Detail")
+
+    fc1, fc2 = st.columns(2)
+    with fc1:
+        month_opts = ["All"] + _cached_brokerage_months(client_id)
+        month_pick = st.selectbox("Month", month_opts, key="brk_client_month")
+    with fc2:
+        rta_opts = ["All"] + sorted({r["rta"] for r in rows})
+        rta_pick = st.selectbox("RTA", rta_opts, key="brk_client_rta")
+
+    filtered = rows
+    if month_pick != "All":
+        filtered = [r for r in filtered if r["month_key"] == month_pick]
+    if rta_pick != "All":
+        filtered = [r for r in filtered if r["rta"] == rta_pick]
+
+    st.caption(f"{len(filtered)} transaction(s)")
+
+    if filtered:
+        detail_rows = [{
+            "Date": _fmt_date(r.get("proc_date")),
+            "RTA": r["rta"],
+            "Folio": r["folio_no"],
+            "Scheme": r["scheme_name"] or r["scheme_code"],
+            "Txn No": r.get("txn_no") or "—",
+            "Txn Amount": round(float(r.get("txn_amount") or 0), 2),
+            "Brokerage %": round(float(r.get("brokerage_pct") or 0), 4),
+            "Brokerage": round(float(r.get("brokerage_amount") or 0), 2),
+            "Type": r.get("brokerage_type") or "—",
+        } for r in filtered]
+
+        st.dataframe(
+            pd.DataFrame(detail_rows),
+            use_container_width=True,
+            hide_index=True,
+            height=min(500, 40 + 35 * len(detail_rows)),
+            column_config={
+                "Txn Amount":  st.column_config.NumberColumn(format="₹ %.2f"),
+                "Brokerage %": st.column_config.NumberColumn(format="%.4f"),
+                "Brokerage":   st.column_config.NumberColumn(format="₹ %.2f"),
+            },
+        )
+
+        csv = pd.DataFrame(detail_rows).to_csv(index=False).encode("utf-8")
+        st.download_button(
+            "⬇️ Download Brokerage (CSV)",
+            csv,
+            f"brokerage_client_{client_id}.csv",
+            "text/csv",
+            key=f"brk_client_dl_{client_id}",
+        )
 
 # ══════════════════════════════════════════════════════════════
 # PAGE 1 — CLIENTS
@@ -345,11 +815,14 @@ def render_clients_page() -> None:
     f3.metric("Total folios", len(folios))
 
     # ── Tabs ─────────────────────────────────────────────────
-    tab_portfolio, tab_cg, tab_sips, tab_transactions = st.tabs(
-        ["📈 Portfolio & AUM", "💰 Capital Gains", "🔄 Active SIPs", "📜 Transactions"]
+    tab_portfolio, tab_cg, tab_brokerage, tab_sips, tab_transactions = st.tabs(
+        ["📈 Portfolio & AUM", "💰 Capital Gains", "💼 Brokerage",
+         "🔄 Active SIPs", "📜 Transactions"]
     )
     with tab_cg:
         render_capital_gains(client_id)
+    with tab_brokerage:
+        render_client_brokerage(client_id)
 
     # ══════════════════════════════════════════════════════════
     # TAB 1 — PORTFOLIO
@@ -826,9 +1299,200 @@ def render_upload_page() -> None:
 
 
 # ══════════════════════════════════════════════════════════════
+# PAGE — BROKERAGE (firm-wide)
+# ══════════════════════════════════════════════════════════════
+def render_brokerage_page() -> None:
+    st.header("💼 Brokerage")
+
+    firm = _cached_firm_brokerage_summary()
+    if firm["txn_count"] == 0:
+        st.info("No brokerage data yet. Upload CAMS WBR77 and KFin MFSD205 files.")
+        return
+
+    # ── Firm-wide KPIs ──
+    f1, f2, f3, f4 = st.columns(4)
+    f1.metric("Total Brokerage", _fmt_inr(firm["total_brokerage"]))
+    f2.metric("Transactions", firm["txn_count"])
+    f3.metric("Unique Folios", firm["unique_folios"])
+    f4.metric("Latest Month", firm["latest_month"] or "—")
+
+    f5, f6, f7 = st.columns(3)
+    f5.metric("CAMS Brokerage", _fmt_inr(firm["cams_brokerage"]),
+              delta=f"{firm['cams_count']} txns")
+    f6.metric("KFIN Brokerage", _fmt_inr(firm["kfin_brokerage"]),
+              delta=f"{firm['kfin_count']} txns")
+    f7.metric("Months of Data", firm["month_count"])
+
+    st.divider()
+
+    # ── Month filter (applies to detail + top clients) ──
+    months = _cached_brokerage_months(None)
+    mf1, mf2, mf3 = st.columns([2, 1, 3])
+    with mf1:
+        month_pick = st.selectbox("Filter by Month", ["All"] + months,
+                                  key="brk_page_month")
+    month_filter = None if month_pick == "All" else month_pick
+    if month_filter:
+        with mf2:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            st.caption(f"Filtered to **{month_filter}**")
+
+    # ── Monthly trend chart ──
+    st.markdown("### 📈 Monthly Trend")
+    monthly_all = _cached_brokerage_by_month(None)
+    if monthly_all:
+        df_monthly = pd.DataFrame(monthly_all).sort_values("month")
+        st.bar_chart(df_monthly.set_index("month")["brokerage_amount"])
+
+    st.divider()
+
+    # ── Two-column split: RTA + AMC ──
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.markdown("### 🏢 RTA Split")
+        rta_rows = get_brokerage_by_rta(client_id=None)
+        if rta_rows:
+            rta_df = pd.DataFrame(rta_rows).sort_values(
+                "brokerage_amount", ascending=False)
+            rta_df["share_pct"] = (
+                rta_df["brokerage_amount"] / rta_df["brokerage_amount"].sum() * 100
+            ).round(2)
+            st.dataframe(
+                rta_df.rename(columns={
+                    "rta": "RTA",
+                    "brokerage_amount": "Brokerage",
+                    "txn_count": "Txns",
+                    "share_pct": "Share %",
+                }),
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Brokerage": st.column_config.NumberColumn(format="₹ %.2f"),
+                    "Share %":   st.column_config.NumberColumn(format="%.2f%%"),
+                },
+            )
+
+    with col2:
+        st.markdown("### 🏦 Top AMCs")
+        amc_rows = get_brokerage_by_amc(client_id=None, top=15)
+        if amc_rows:
+            amc_df = pd.DataFrame(amc_rows).rename(columns={
+                "rta": "RTA",
+                "amc_code": "AMC Code",
+                "brokerage_amount": "Brokerage",
+                "txn_count": "Txns",
+            })
+            st.dataframe(
+                amc_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Brokerage": st.column_config.NumberColumn(format="₹ %.2f"),
+                },
+            )
+
+    st.divider()
+
+    # ── Top clients ──
+    st.markdown("### 👥 Top Clients by Brokerage")
+    client_rows = get_brokerage_by_client(top=20, month=month_filter)
+    if client_rows:
+        client_df = pd.DataFrame(client_rows).rename(columns={
+            "investor_name": "Investor",
+            "folio_no": "Folio",
+            "brokerage_amount": "Brokerage",
+            "txn_count": "Txns",
+        })
+        st.dataframe(
+            client_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Brokerage": st.column_config.NumberColumn(format="₹ %.2f"),
+            },
+        )
+
+    st.divider()
+
+    # ── Transaction detail ──
+    st.markdown("### 📜 All Transactions")
+
+    detail = _cached_firm_brokerage(month_filter)
+    if not detail:
+        st.info(f"No brokerage transactions for {month_filter or 'any month'}.")
+        return
+
+    fc1, fc2, fc3 = st.columns(3)
+    with fc1:
+        rta_opts = ["All"] + sorted({r["rta"] for r in detail})
+        rta_pick = st.selectbox("RTA", rta_opts, key="brk_page_rta")
+    with fc2:
+        investor_opts = sorted({r.get("investor_name") or "Unknown"
+                                for r in detail})
+        inv_pick = st.selectbox("Investor",
+                                ["All"] + investor_opts,
+                                key="brk_page_inv")
+    with fc3:
+        amc_opts = ["All"] + sorted({r.get("amc_code") or "Unknown"
+                                     for r in detail})
+        amc_pick = st.selectbox("AMC Code", amc_opts, key="brk_page_amc")
+
+    filtered = detail
+    if rta_pick != "All":
+        filtered = [r for r in filtered if r["rta"] == rta_pick]
+    if inv_pick != "All":
+        filtered = [r for r in filtered
+                    if (r.get("investor_name") or "Unknown") == inv_pick]
+    if amc_pick != "All":
+        filtered = [r for r in filtered
+                    if (r.get("amc_code") or "Unknown") == amc_pick]
+
+    st.caption(f"{len(filtered)} transaction(s)")
+
+    if filtered:
+        detail_rows = [{
+            "Date": _fmt_date(r.get("proc_date")),
+            "RTA": r["rta"],
+            "Folio": r["folio_no"],
+            "Investor": r.get("investor_name") or "—",
+            "AMC": r.get("amc_code") or "—",
+            "Scheme": r["scheme_name"] or r["scheme_code"],
+            "Txn No": r.get("txn_no") or "—",
+            "Txn Amount": round(float(r.get("txn_amount") or 0), 2),
+            "Brokerage %": round(float(r.get("brokerage_pct") or 0), 4),
+            "Brokerage": round(float(r.get("brokerage_amount") or 0), 2),
+            "Type": r.get("brokerage_type") or "—",
+            "Sub-Broker": r.get("sub_broker") or "—",
+        } for r in filtered]
+
+        st.dataframe(
+            pd.DataFrame(detail_rows),
+            use_container_width=True,
+            hide_index=True,
+            height=min(600, 40 + 35 * len(detail_rows)),
+            column_config={
+                "Txn Amount":  st.column_config.NumberColumn(format="₹ %.2f"),
+                "Brokerage %": st.column_config.NumberColumn(format="%.4f"),
+                "Brokerage":   st.column_config.NumberColumn(format="₹ %.2f"),
+            },
+        )
+
+        csv = pd.DataFrame(detail_rows).to_csv(index=False).encode("utf-8")
+        st.download_button(
+            "⬇️ Download Brokerage (CSV)",
+            csv,
+            f"brokerage_{month_filter or 'all'}.csv",
+            "text/csv",
+            key=f"brk_page_dl_{month_filter or 'all'}",
+        )
+
+# ══════════════════════════════════════════════════════════════
 # ROUTING
 # ══════════════════════════════════════════════════════════════
 if page == "Clients":
     render_clients_page()
+elif page == "Brokerage":
+    render_brokerage_page()
 else:
     render_upload_page()
