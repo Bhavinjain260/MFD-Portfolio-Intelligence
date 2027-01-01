@@ -60,6 +60,8 @@ from import_service import (
     relink_all,
 )
 
+from capital_gain_service import available_financial_years, get_capital_gains_view
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -203,6 +205,33 @@ with st.sidebar:
             st.error(result["msg"])
 
 
+def render_capital_gains(client_id: int) -> None:
+    c1, c2 = st.columns([1, 2])
+    fy = c1.selectbox("Financial Year", available_financial_years(client_id), key="cg_fy")
+    key = f"cg_scheme_{client_id}_{fy}"
+    choice = st.session_state.get(key, "All schemes")
+
+    view = get_capital_gains_view(client_id, fy)
+    scheme_id = view["schemes"].get(choice)
+    c2.selectbox("Scheme", list(view["schemes"]), key=key)
+    if scheme_id is not None:
+        view = get_capital_gains_view(client_id, fy, scheme_id)
+
+    for col, (label, value) in zip(st.columns(4), view["metrics"]):
+        col.metric(label, value)
+    st.caption(view["caption"])
+    for w in view["warnings"]:
+        st.warning(w)
+
+    for title, rows in (("Scheme-wise gains", view["by_scheme"]),
+                        ("Matched lots (FIFO)", view["lots"]),
+                        ("Unlinked transactions", view["unlinked"])):
+        if rows:
+            st.markdown(f"#### {title}")
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    if not view["lots"]:
+        st.info("No redemptions for this period.")
+
 # ══════════════════════════════════════════════════════════════
 # PAGE 1 — CLIENTS
 # ══════════════════════════════════════════════════════════════
@@ -316,9 +345,11 @@ def render_clients_page() -> None:
     f3.metric("Total folios", len(folios))
 
     # ── Tabs ─────────────────────────────────────────────────
-    tab_portfolio, tab_sips, tab_transactions = st.tabs(
-        ["📈 Portfolio & AUM", "🔄 Active SIPs", "📜 Transactions"]
+    tab_portfolio, tab_cg, tab_sips, tab_transactions = st.tabs(
+        ["📈 Portfolio & AUM", "💰 Capital Gains", "🔄 Active SIPs", "📜 Transactions"]
     )
+    with tab_cg:
+        render_capital_gains(client_id)
 
     # ══════════════════════════════════════════════════════════
     # TAB 1 — PORTFOLIO

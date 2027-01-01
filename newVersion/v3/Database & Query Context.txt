@@ -886,3 +886,619 @@ CREATE INDEX IF NOT EXISTS idx_transactions_folio ON transactions(folio_id);
 - **Importers:** yes, ready. New file → same command → upsert + re-link.
 - **Dedup:** already done — `clients.client_key` (`P:PAN` or `M:guardian:name`) ensures one `client_id` per person across all sources.
 - **Listing with source coverage:** the `v_clients_summary` view above — one row per client, `in_bse / in_cams / in_kfin` flags, folio/txn counts, sortable by `source_count`. Single-source clients show up naturally — they're not filtered out.
+
+
+# MFD Portfolio Intelligence — Project Context
+
+**Last updated:** 2027-01-01
+**Repo:** `v3/`
+**DB:** PostgreSQL 16 · `DATABASE_URL` env var (e.g. `postgresql://user@localhost/mfd`)
+**Run app:** `streamlit run streamlit/app.py`
+
+---
+
+## 1. Directory layout
+
+```
+v3/
+├── .venv/                       Python venv (scipy, pandas, psycopg, streamlit required)
+├── nav_data/                    NAV snapshots — nav_YYYY-MM-DD.txt
+├── test_data/                   Sample files (Bse/, CAMS/, KFIN/, Nav/)
+├── common/                      ← Pure-Python service layer (no Streamlit)
+│   ├── client_service.py        Client queries, holdings/portfolio, SIPs, holdings views
+│   ├── import_service.py        File → importer dispatcher, detect_report, relink_all
+│   ├── xirr_service.py          XIRR solver + per-scheme / per-client XIRR (needs scipy)
+│   └── diag_xirr.py             Diagnostic script for XIRR troubleshooting
+├── streamlit/
+│   └── app.py                   UI (Clients + Upload pages). Leaf of dep graph.
+├── import_bse.py                BSE client master, SIP master, scheme master importer
+├── import_cams.py               CAMS wbr9/wbr2/wbr49/wbr77/wbr4; link_all() lives here
+├── import_kfin.py               KFin mfsd211/mfsd201/mfsd243/mfsd205/mfsd203
+├── import_nav.py                AMFI NAV fetch/parse/ingest + read helpers
+├── init_db.py                   Schema, indexes, links
+└── requirements.txt
+```
+
+**Dependency direction:** `streamlit/app.py` → `common/{client,import,xirr}_service.py` → `import_*.py` → `psycopg`. `app.py` is a leaf; nothing imports from it.
+
+---
+
+## 2. Database schema
+
+### 2.1 Unified tables (the ones the UI queries)
+
+#### `clients`
+| column | notes |
+|---|---|
+| `client_id` | BIGSERIAL PK |
+| `client_key` | UNIQUE — `'P:' \|\| PAN` (adults) or `'M:' \|\| guardian_pan \|\| ':' \|\| name` (minors) |
+| `name` | normalised: `UPPER`, punctuation stripped, **`REP BY …` suffix stripped** |
+| `pan` | primary holder PAN (NULL for minors) |
+| `guardian_pan` | for minors |
+
+Dedup happens at import time: same PAN from BSE, CAMS, KFIN → same `client_id`.
+
+#### `client_uccs`
+`(ucc PK, client_id FK)`. BSE UCC → client. Populated from BSE client master. Used by `link_all()`.
+
+#### `folios`
+`(folio_id PK, client_id, rta, amc_code, folio_no)`. UNIQUE `(rta, amc_code, folio_no)`.
+- `rta` ∈ `'CAMS'`, `'KFIN'` (BSE doesn't write `folios`)
+- `folio_no` is normalised — uppercase, `SPLIT_PART(UPPER(…), '/', 1)` (so `6889538/49` → `6889538`)
+
+#### `schemes`
+`(scheme_id PK, isin UNIQUE, name)`. One row per ISIN. Populated by both `import_bse.py scheme` and `import_nav.py`.
+
+#### `scheme_codes`
+`(rta, code, scheme_id)` — maps RTA-specific scheme codes to a `scheme_id`. Populated from BSE scheme master: `code = CHANNEL_PARTNER_CODE` (e.g. `G340`, `105MSGP`), `rta` from `RTA_AGENT_CODE`. Used by `link_all()` to resolve `transactions.product_code` → `scheme_id`.
+
+#### `transactions` (unified txn table)
+`(txn_id PK, folio_id FK, scheme_id, product_code, trxn_no, trade_date, txn_type, units, nav, amount)`. UNIQUE `(folio_id, trxn_no)`.
+- `units` is the **raw** value from the source (may be signed or unsigned depending on RTA — see view `v_transactions_signed`)
+
+#### `sips` (unified SIP table)
+`(sip_id PK, regn_no, source, client_id, folio_id, scheme_id, amount, status)`. UNIQUE `(source, regn_no)`.
+- `source` = `'BSE'` / `'CAMS:' || UPPER(amc_code)` / `'KFIN:' || UPPER(fund_code)`
+- `regn_no` = `xsip_regn_no` (BSE) / `auto_trno` (CAMS) / `reg_slno` (KFin)
+
+#### `nav` (legacy, scheme-level — used by UI)
+`(scheme_id, nav_date) PK`, `nav NUMERIC`. One row per scheme per date. **The UI uses this table.**
+
+#### `nav_schemes`, `nav_options`, `nav_history` (richer AMFI layer)
+- `nav_schemes(scheme_code PK, scheme_name, fund_house, category)`
+- `nav_options(id PK, scheme_code FK, plan, option_name, isin_payout, isin_reinvest)`
+- `nav_history(nav_option_id FK, nav_date, nav_value)` — PK `(nav_option_id, nav_date)`
+
+### 2.2 Views (created by `ensure_holdings_views()` in `client_service.py`)
+
+#### `v_transactions_signed`
+Normalises units sign across RTAs:
+- **CAMS** — source stores positive units; redemption signalled by `txn_type LIKE 'R%'` (mainly `R1`), plus `%RED%`, `%SWITCH_OUT%`, `SO`/`SWO`/`SWP` → negate
+- **KFIN** — units already signed at source → keep as-is
+
+Exposes `signed_units` (positive = purchase, negative = redemption).
+
+#### `v_holdings_by_folio_scheme`
+Per `(folio, scheme)` aggregate with latest NAV from `nav`:
+- `units` = Σ signed_units
+- `net_cash_invested` = Σ(signed purchases) − Σ(redemptions)
+- `latest_nav`, `latest_nav_date`, `current_value` = units × latest_nav
+
+Filters out near-zero positions (`ABS(units) > 0.0001`).
+
+#### `v_client_holdings`
+Per `(client, scheme)` — aggregates across folios. Includes `product_codes` (comma-joined), `folio_count`, `folios` (comma-joined `RTA:folio_no`).
+
+### 2.3 Source tables (raw, one per file type)
+
+| RTA | Folio master | Transactions | SIP | AUM | Brokerage |
+|---|---|---|---|---|---|
+| CAMS | `cams_wbr9_folio` | `cams_wbr2_transaction` | `cams_wbr49_sip` | `cams_wbr4_aum` | `cams_wbr77_brokerage` |
+| KFin | `kfin_mfsd211_folio` | `kfin_mfsd201_transaction` | `kfin_mfsd243_sip` | `kfin_mfsd203_aum` | `kfin_mfsd205_brokerage` |
+| BSE | `bse_client_master` | — | `bse_sip` | — | — |
+| BSE scheme | `bse_scheme_master` | — | — | — | — |
+
+`cams_wbr4_aum`, `cams_wbr77_brokerage`, `kfin_mfsd203_aum`, `kfin_mfsd205_brokerage` have `folio_id BIGINT REFERENCES folios` (from `init_db.LINKS`). **`cams_wbr2_transaction` / `kfin_mfsd201_transaction` / `cams_wbr49_sip` / `kfin_mfsd243_sip` do NOT have `folio_id`** — SIPs link through the unified `sips` table instead.
+
+### 2.4 Audit tables
+`import_log(id, report, file_name, rows_in, rows_failed, at)` — per import.
+`import_errors(id, import_id, line_no, error, data JSONB)` — per failed row.
+
+---
+
+## 3. Import pipeline — file → source table → unified table → linked
+
+Every importer does:
+1. **Parse file** — header-driven (column names from first row)
+2. **For each row**:
+   - `client_id()` — upsert on `client_key` → get/create `client_id`
+   - `folio_id()` — upsert on `(rta, amc_code, folio_no)` → get/create `folio_id`
+   - Upsert source row (`ON CONFLICT … DO UPDATE`)
+3. **Call `link_all(cur)`** at the end (in `import_cams.py`)
+
+### Files and their entry points
+
+| File | Command | Populates |
+|---|---|---|
+| `import_bse.py` | `scheme FILE` | `bse_scheme_master`, `schemes`, `scheme_codes` |
+| | `client FILE` | `bse_client_master`, `clients`, `client_uccs` |
+| | `sip FILE` | `bse_sip`, `sips` (source='BSE') |
+| `import_cams.py` | `wbr9 FILE` | `cams_wbr9_folio`, `clients`, `folios` |
+| | `wbr2 FILE` | `cams_wbr2_transaction`, `transactions`, `folios` (placeholder if needed) |
+| | `wbr49 FILE` | `cams_wbr49_sip`, `sips` (source='CAMS:…') |
+| | `wbr77 FILE` | `cams_wbr77_brokerage` |
+| | `wbr4 FILE` | `cams_wbr4_aum` |
+| `import_kfin.py` | `mfsd211 FILE` | `kfin_mfsd211_folio`, `clients`, `folios` |
+| | `mfsd201 FILE` | `kfin_mfsd201_transaction`, `transactions`, `folios` (placeholder) |
+| | `mfsd243 FILE` | `kfin_mfsd243_sip`, `sips` (source='KFIN:…') |
+| | `mfsd205 FILE` | `kfin_mfsd205_brokerage` |
+| | `mfsd203 FILE` | `kfin_mfsd203_aum` |
+| `import_nav.py` | (no args) / `YYYY-MM-DD` / `FILE` | `nav_schemes`, `nav_options`, `nav_history`, `nav`, `schemes` |
+
+**Order doesn't matter.** Re-running any importer triggers `link_all()`.
+
+### Out-of-order behaviour
+
+| Order | Behaviour |
+|---|---|
+| `wbr2` (txn) before `wbr9` (folio master) | ✅ `folio_id()` creates placeholder; `wbr9` fills `client_id` on upsert |
+| `mfsd201` (txn) before `mfsd211` | ✅ same |
+| `wbr2` before BSE scheme master | ✅ `scheme_id` NULL → filled by `link_all()` later |
+| `wbr2` before `wbr49` | ✅ works — FK dropped, `siptrxnno` kept as text |
+| `mfsd243` (SIP) before `mfsd211` | ✅ backfilled by 3 passes in `link_all()` |
+| `mfsd205`/`mfsd203` before `mfsd211` | ✅ backfilled |
+| BSE SIP before CAMS/KFin SIP | ✅ cross-RTA propagation via `xsip_regn_no` on next `link_all()` |
+
+---
+
+## 4. `link_all()` — the central linking pass
+
+Lives in `import_cams.py`. Runs at the end of every import; can also be triggered by sidebar **🔄 Re-link all (no upload)** → `import_service.relink_all()`.
+
+Steps (in order):
+
+1. **`transactions.scheme_id`** ← `folios + scheme_codes`
+   ```sql
+   UPDATE transactions t SET scheme_id = c.scheme_id
+   FROM folios f, scheme_codes c
+   WHERE t.scheme_id IS NULL AND f.folio_id = t.folio_id
+     AND c.rta = f.rta AND c.code = t.product_code
+   ```
+
+2. **`sips.client_id`** ← `bse_sip + client_uccs`
+
+3. **`sips.folio_id`** ← BSE SIP folio (uniqueness-guarded `HAVING COUNT(*) = 1`)
+
+4. **`sips.scheme_id`** ← BSE SIP → `bse_scheme_master` → `schemes`, join on **(rta_scheme_code, normalised scheme_name)**:
+   ```sql
+   UPPER(REGEXP_REPLACE(m.scheme_name, '[^A-Za-z0-9]+', '', 'g')) AS norm_name
+   ```
+   **Why two keys:** `rta_scheme_code` alone is not unique across AMCs (7 AMCs share `'02'`, 4 share `'MSGP'`). Scheme names differ only by spacing (`FLEXICAP` vs `FLEXI CAP`). `HAVING COUNT(DISTINCT x.scheme_id) = 1` rejects genuinely ambiguous groups.
+
+5. **Cross-RTA SIP propagation** (4 UPDATEs) — BSE ↔ CAMS ↔ KFin:
+   - `cams_wbr49_sip.request_ref_no = bse_sip.xsip_regn_no`
+   - `kfin_mfsd243_sip.reg_slno = bse_sip.xsip_regn_no`
+   - Join key: `s.source = 'CAMS:' || UPPER(TRIM(amc_code))` / `'KFIN:' || UPPER(TRIM(fund_code))`
+   - Guarded by `HAVING COUNT(*) = 1` (skips ambiguous matches)
+
+6. **KFin backfill passes** for out-of-order uploads:
+   - `kfin_mfsd205_brokerage.folio_id` ← `folios` (rta='KFIN', amc_code=fund, folio_no)
+   - `kfin_mfsd203_aum.folio_id` ← same
+   - **`sips` (KFin) `folio_id` / `client_id`** — NOT `kfin_mfsd243_sip` (that table has no `folio_id` column!):
+     ```sql
+     UPDATE sips s SET folio_id = COALESCE(s.folio_id, f.folio_id),
+                       client_id = COALESCE(s.client_id, f.client_id)
+     FROM kfin_mfsd243_sip k JOIN folios f
+       ON f.rta = 'KFIN'
+      AND f.amc_code = UPPER(TRIM(k.fund_code))
+      AND f.folio_no = TRIM(SPLIT_PART(UPPER(k.folio), '/', 1))
+     WHERE s.source = 'KFIN:' || UPPER(TRIM(k.fund_code))
+       AND s.regn_no = k.reg_slno
+       AND (s.folio_id IS NULL OR s.client_id IS NULL)
+     ```
+
+---
+
+## 5. NAV pipeline
+
+### 5.1 Write path (ensure a date is in DB)
+
+`import_nav.fetch_nav_for_date(date_iso)` — order:
+1. **Disk snapshot** `nav_data/nav_<date>.txt` → ingest, no network
+2. **DB** — if rows AND snapshot both exist, return immediately
+3. **Live** (only if `date_iso == today`) — `NAVAll.txt` (~18k rows trading day)
+4. **History endpoint** — ~900–1500 rows for a trading day
+
+Returns `{ok, source, rows, date, requested, path}`. `date` may differ from `requested` on weekends/holidays (AMFI returns last trading day).
+
+`_save_snapshot` refuses to overwrite a richer file (existing rows > new).
+
+### 5.2 Worker-facing syncs
+- `sync_today_live(force=False)` — respects 15:00 / 23:00 cutoffs (domestic/foreign NAVs); skips if already fresh
+- `sync_previous_day(force=False, max_lookback=10)` — reads `max(nav_date)`, computes prev weekend-skipping business day, fetches via history endpoint; walks back if a fetch fails
+- `backfill_days(n=5)` — catch-up N business days
+- `ensure_startup_navs(days_back=7)` — app startup: yesterday + 7-days-ago via history
+
+### 5.3 Read path — pure DB
+- `get_nav_or_previous(isin, as_of=None)` → `(nav, nav_date)` most recent ≤ as_of
+- `get_latest_navs_for_isins(isins, as_of=None)` → `{isin: (nav, date)}`, one query
+- `get_nav_for_date(isin, date_iso)` → exact date, None if not published
+- `get_nav_for_date_from_db(date_iso)` → `{isin: nav}` map for exact date
+- `get_or_fetch_nav_for_date(date_iso)` → fetch_nav_for_date + get_nav_for_date_from_db
+- `get_latest_navs_for_scheme_ids` / `get_nav_for_scheme_id` / `get_latest_navs_for_folio` — via `schemes` / `folios`
+
+Per-ISIN walk-back is built into SQL: `ORDER BY nav_date DESC LIMIT 1`.
+
+### 5.4 Format handling — header-driven parser
+
+AMFI's two endpoints have **different column orders**:
+
+| Source | Columns |
+|---|---|
+| Live `NAVAll.txt` (8-col) | `code; isin_payout; isin_reinvest; name; plan; option; nav; date` |
+| History endpoint (8-col) | `code; name; plan; option; isin_payout; isin_reinvest; nav; date` |
+| 6-col variants | `code; isin_p; isin_r; name; nav; date` (no plan/option) |
+
+`parse()` reads the **header row** to build `cols[field] = position`, handling any of these layouts. No normalisation needed. `_normalize_history_text` was **deleted** — the previous version scrambled columns because it rewrote history using the live order.
+
+**Regular-only filter:** `parse()` drops Direct Plan rows (`plan.lower().startswith('direct')` should be the check; the current code has `plan.lower() != "regular plan"`, which skips blank-plan schemes too — see §10).
+
+### 5.5 Manual import
+```bash
+python3 import_nav.py                    # today's live file
+python3 import_nav.py 2026-12-23         # history for a specific date
+python3 import_nav.py /path/to/file.txt  # ingest a saved file
+```
+
+Upsert semantics — re-running a file is idempotent. Does not delete (partial file won't remove existing schemes for that date).
+
+---
+
+## 6. Service layer (`common/`)
+
+### 6.1 `client_service.py` — all client/portfolio queries
+
+**Public API:**
+```python
+list_clients(search=None, limit=500)          → list[dict]  # one row per client with in_bse/in_cams/in_kfin badges
+get_client(client_id / pan / ucc / name)      → dict | None
+get_client_folios(client_id=…)                → list[dict]  # folio_id, rta, amc_code, folio_no, txn_count, scheme_count
+get_client_summary()                          → dict        # KPI counts
+
+# Holdings views + diagnostics
+ensure_holdings_views()                       → None  # creates 3 views, idempotent
+get_client_transactions(client_id, folio_id=None, rta=None, scheme_id=None) → list[dict]  # from v_transactions_signed
+get_client_holdings(client_id)                → list[dict]  # from v_client_holdings
+get_client_holdings_by_folio(client_id)       → list[dict]  # from v_holdings_by_folio_scheme
+get_client_holdings_summary(client_id)        → dict
+
+# Portfolio (with XIRR + 1-day diff)
+get_client_portfolio(client_id, as_of_date=None, with_xirr=True) → list[dict]
+    # each item: scheme_id, isin, scheme_name, amc_name (via nav_schemes.fund_house),
+    #            units, invested (net_cash_invested), current_value, gain_loss,
+    #            gain_loss_pct, current_nav, prev_nav, one_day_diff,
+    #            xirr_pct, portfolio_pct, folio_count, folios
+get_client_portfolio_summary(client_id, portfolio=None) → dict
+    # total_value, total_invested, total_gain, total_gain_pct,
+    # total_one_day_diff, portfolio_xirr_pct, unpriced_count, scheme_count
+
+get_scheme_folio_breakdown(client_id, scheme_id) → list[dict]
+
+# SIPs (deduped — BSE primary, CAMS/KFin direct only if regn_no doesn't match BSE)
+get_client_sips(client_id, include_ceased=False) → list[dict]
+get_client_pending_sips(client_id)               → list[dict]  # folio_id IS NULL
+```
+
+**Important details:**
+- `get_client_portfolio` uses `nav_schemes.fund_house` for AMC name (via ISIN)
+- 1-day diff: `(latest_nav − prev_nav) × units` where `prev_nav` is the latest `nav` row `< latest_nav_date`
+- XIRR: calls `xirr_service.compute_scheme_xirr(client_id, scheme_id)` — **wrapped in try/except Exception** → silent `None` on failure (see §10)
+
+### 6.2 `xirr_service.py` — XIRR calculations
+
+**Requires `scipy`:** `from scipy.optimize import newton, brentq`.
+
+**Public API:**
+```python
+calculate_xirr(dates, amounts, guess=0.01)    → float | None  # Excel XIRR formula
+compute_folio_scheme_xirr(folio_id, scheme_id, current_value, as_of_date=None) → dict
+compute_scheme_xirr(client_id, scheme_id, as_of_date=None)    → dict  # all folios of one scheme
+compute_client_xirr(client_id, as_of_date=None)               → dict  # portfolio level
+```
+
+Cash flow sign convention (via `_rows_to_cash_flows` on `v_transactions_signed`):
+- `signed_units > 0` (purchase) → **-abs(amount)** (outflow)
+- `signed_units < 0` (redemption) → **+abs(amount)** (inflow)
+- Terminal flow at `as_of`: **+abs(current_value)**
+
+**Aggregate-then-solve** (not average of per-folio XIRRs) for `compute_scheme_xirr` — mathematically correct for multi-folio schemes.
+
+### 6.3 `import_service.py` — file dispatcher
+
+**Public API:**
+```python
+list_supported_reports()  → list[dict]  # UI dropdown options: {group, key, module, report, label}
+detect_report(path)       → (module, report) | None  # from file header row
+upload_file(path, report_hint=None)  → dict  # {ok, report, module, rows, errors, ignored}
+upload_bytes(data, filename, report_hint=None) → dict  # Streamlit UploadedFile wrapper
+relink_all()              → dict  # calls import_cams.link_all() without re-uploading
+```
+
+**Report detection** (content-based, from header row):
+- NAV: `ISIN DIV PAYOUT` + `SCHEME CODE`
+- CAMS wbr2: `FOLIOCHK` + `TRXNNO`
+- CAMS wbr9: `FOLIOCHK` + `RUPEE_BAL`
+- CAMS wbr49: `AUTO_TRNO` + `AUTO_AMOUNT`
+- CAMS wbr77: `TRXN_NO` + `BROKERAGE_ACRUAL_MONTH`
+- CAMS wbr4: `FOLIOCHK` + `REP_DATE` + `CLOS_BAL`
+- KFIN mfsd201: `TD_ACNO` + `TD_TRNO`
+- KFIN mfsd211: `FOLIO` + `INVESTOR_NAME` + `PAN_NUMBER`
+- KFIN mfsd243: `REG_SLNO` + `SCHEME`
+- KFIN mfsd203: `FOLIO_NUMBER` + `SCHEME_CODE`
+- KFIN mfsd205: `TRANSACTION_NUMBER` + `ACCOUNT_NUMBER` + `PERCENTAGE`
+- BSE scheme: `SCHEME CODE` + `CHANNEL PARTNER CODE`
+- BSE client: `CLIENT_CODE` + `PRIMARY_HOLDER_PAN`
+- BSE sip: `XSIP REGN NO`
+
+---
+
+## 7. Streamlit app (`streamlit/app.py`)
+
+**Bootstrap** (top of file, before local imports):
+```python
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent  # v3/
+_COMMON_DIR = _PROJECT_ROOT / "common"
+sys.path.append(str(_COMMON_DIR))   # for client_service, import_service, xirr_service
+sys.path.append(str(_PROJECT_ROOT)) # for import_bse/cams/kfin/nav
+os.environ.setdefault("NAV_TEXT_DIR", str(_PROJECT_ROOT / "nav_data"))
+```
+
+**Startup guard:** `DATABASE_URL` must be set. `ensure_holdings_views()` runs once per session (`st.session_state["holdings_views_ready"]`).
+
+**Cached wrappers** (`@st.cache_data` — cache lives here, services stay pure):
+- `_cached_summary` (ttl 1800)
+- `_cached_list_clients(search)` (ttl 1800)
+- `_cached_folios(client_id)` (ttl 1800)
+- `_cached_portfolio(client_id)` (ttl 600)
+- `_cached_portfolio_summary(client_id, portfolio)` (ttl 600)
+- `_cached_scheme_folios(client_id, scheme_id)` (ttl 600)
+- `_cached_sips(client_id, include_ceased)` (ttl 600)
+- `_cached_transactions(client_id)` (ttl 600)
+- `_cached_pending_sips(client_id)` (ttl 600)
+
+**Sidebar:**
+- Radio: `Clients` / `Upload`
+- `🔄 Refresh data` — clears all caches + reruns
+- `🔄 Re-link all (no upload)` — calls `import_service.relink_all()`
+
+**Page 1 — Clients:**
+1. KPI strip (total, in_bse, in_cams, in_kfin, no_folios)
+2. Search box → client list table (with `🅑🅒🅚` source badges)
+3. Client selector + identity card
+4. Folio strip (CAMS / KFIN / total) OR pending-SIP list if client has no folios yet
+5. **Tabs:**
+   - **Portfolio & AUM** — 5 metrics (Total Value, Total Invested, Gain/Loss, Portfolio XIRR, 1-Day Diff) + holdings table + scheme drill-down (per-folio breakdown + transactions) + expandable folios
+   - **Active SIPs** — toggle for ceased; deduped SIP list (BSE primary)
+   - **Transactions** — filter by RTA / Folio / Scheme
+
+**Page 2 — Upload:**
+1. Override panel (grouped by BSE/CAMS/KFIN/NAV — sets `st.session_state["report_hint"]`)
+2. File uploader → preview first 500 chars
+3. Auto-detection → "Will import as: `import_cams` · `wbr2`" (or "override: …")
+4. Import button → `upload_bytes` → success/error → cache clear → toast
+
+---
+
+## 8. Key data / conventions
+
+**Folio number normalisation** — `norm_folio(v)`:
+- Uppercase, trim, split on `/`, keep first part
+- `6889538/49` → `6889538`
+- Used for `folios.folio_no` and all joins to it
+
+**Scheme name normalisation** — `norm_name(v)`:
+- Uppercase, keep only `[A-Za-z0-9 ]`
+- **Strips `REP BY …` suffix** (KFin minor convention)
+- Used for `clients.name` (minor dedup)
+
+**ISIN handling:**
+- `schemes.isin` — one row per ISIN (from BSE scheme master and NAV importer)
+- `nav_options.isin_payout` / `isin_reinvest` — one ISIN per option row
+- Link from `schemes` to `nav_options` is on-the-fly in queries — no FK stored (my earlier `nav_option_id` proposal was dropped; `nav` legacy table is used for folio valuation)
+
+**Transaction `product_code`:**
+- CAMS = `PRODCODE` (`G340`, `L689G`, `H44`, `PP001RG`, …)
+- KFin = `FMCODE` (`105MSGP`, `127FMGP`, `185SCRG`, …)
+- These equal BSE `CHANNEL_PARTNER_CODE` and resolve via `scheme_codes.code = transactions.product_code`
+
+**Minor clients:**
+- `pan IS NULL`, `guardian_pan` set
+- `client_key = 'M:' || guardian_pan || ':' || name`
+- In UI: shown as "Minor · guardian PAN X"
+
+---
+
+## 9. Fixes and patches applied (chronological summary)
+
+| # | Bug | Fix | File |
+|---|---|---|---|
+| 1 | `read_bse` turned Excel ints into `"12345.0"` | `_excel_cell` recovers int form | `import_bse.py` |
+| 2 | Direct Plan rows imported | `scheme_reader` skips `\bDIRECT\b` in plan/name; 18,698 rows skipped | `import_bse.py` |
+| 3 | `save_source` NULL keys bypass `ON CONFLICT` | Coalesce NULL key cols to `""`/`0` | `import_cams.py` |
+| 4 | `cams_date` `IndexError` on empty date | Explicit `if not s: raise ValueError` | `import_cams.py` |
+| 5 | Missing ISIN silently skipped | `raise ValueError("missing ISIN")` | `import_bse.py` |
+| 6 | `psycopg.IntegrityError` escaped try/except | Added to except tuple | `import_cams.py` |
+| 7 | Quote-blind delimiter detection | `pick_delimiter` helper | `import_cams.py`, `import_kfin.py` |
+| 8 | `SystemExit` slipped past `except Exception` | Changed to `ValueError` | `import_nav.py` |
+| 9 | AMFI history format scrambled (`_normalize_history_text`) | Deleted; `parse()` is now header-driven | `import_nav.py` |
+| 10 | `fetch_nav_for_date` DB early-return skipped snapshot | Only returns if snapshot file exists too; falls through otherwise | `import_nav.py` |
+| 11 | `nav_service.py` DB fallback: `?` → `%s` + `get_conn` missing | Applied when using old service (mostly replaced now) | `nav_service.py` / `init_db.py` |
+| 12 | BSE SIP → scheme link failed (rta_scheme_code non-unique) | Join on `(rta_scheme_code, normalised scheme_name)` | `import_cams.link_all` |
+| 13 | JM FLEXICAP vs JM FLEXI CAP mismatch | `REGEXP_REPLACE(…, '[^A-Za-z0-9]+', '', 'g')` | `import_cams.link_all` |
+| 14 | `cams_wbr2_sip_fkey` blocked wbr2 before wbr49 | Dropped FK; `init_db.FKS = ""` | `init_db.py` + DB |
+| 15 | KFin SIP `folio_id` NULL (no `folio_id` column on `kfin_mfsd243_sip`) | Backfill via `sips` table, not raw table | `import_cams.link_all` |
+| 16 | Minor clients duplicated by `REP BY` name convention | `norm_name` strips `REP BY …` | `import_cams.py` |
+| 17 | Minor merge (KALP JAIN, VIDHI JAIN) | Manual SQL: redirect `sips`, `client_uccs`; delete duplicates | DB one-off |
+| 18 | `psycopg` `%` placeholder error in `get_client_sips` | `starts_with(s.source, 'CAMS:')` instead of `LIKE 'CAMS:%'` | `client_service.py` |
+| 19 | XIRR column all `None` | `pip install scipy` (was `ModuleNotFoundError`) | env / `xirr_service.py` |
+| 20 | `app.py` couldn't find `client_service` | Path bootstrap: `sys.path.append(common)`, `sys.path.append(v3)` | `streamlit/app.py` |
+| 21 | Old `nav_service.py` can be retired | New `import_nav.py` covers everything (write+read+worker+admin API) | — |
+
+---
+
+## 10. Known gotchas and remaining items
+
+### Nav import nuance
+- `parse()` filters `plan.lower() != "regular plan"` → skips blank-plan schemes too (e.g. Motilal). If old ~8,600 count expected (all plans incl. direct) → remove the filter. For current 38-scheme portfolio: 100% coverage, no issue.
+- History endpoint returns ~900–1500 rows per trading day (not 18k like live). Only the live `NAVAll.txt` on the day has full coverage. Missed days have partial coverage forever — this is an AMFI limitation, not fixable.
+
+### Silent XIRR failures
+`get_client_portfolio` wraps `compute_scheme_xirr` in `try/except Exception` → returns `xirr_pct = None`. If XIRR column shows all `None`:
+1. `pip show scipy` → likely missing, `pip install scipy`
+2. `ls common/xirr_service.py` → file must exist
+3. Run `python3 common/diag_xirr.py` — output tells you exactly which step failed
+
+### Streamlit module reloading
+Streamlit does **not** hot-reload imported modules. Any edit to `common/*.py` or `import_*.py` requires:
+```bash
+pkill -f "streamlit run"
+streamlit run streamlit/app.py
+```
+Editing `streamlit/app.py` alone **is** hot-reloaded on save. Cache clear (`🔄 Refresh data`) doesn't reload modules.
+
+### `rta_scheme_code` shared across AMCs
+`rta_scheme_code` is per-AMC, not global (7 AMCs share `'02'`, 4 share `'MSGP'`). Name-normalisation + `HAVING COUNT(DISTINCT x.scheme_id) = 1` is the current workaround. For real data with many AMCs, populate `amc_code_map` (currently empty) → 2-key join `(amc_code, rta_scheme_code)` — recommended before scaling up.
+
+### 4 unlinked CAMS/KFin SIPs
+Client-level counts — some CAMS/KFin SIPs have no matching BSE `xsip_regn_no` (4 in test data). No BSE registration → no scheme propagation. Not a bug; new BSE SIP file will close them.
+
+### Orphan folios
+Any folio with `client_id IS NULL` (no PAN/guardian PAN in source) won't appear in client queries:
+```sql
+SELECT rta, amc_code, count(*) FROM folios
+WHERE client_id IS NULL GROUP BY 1,2;
+```
+Should be empty.
+
+### Transaction `SUM(units)` sign assumption
+`v_transactions_signed` assumes:
+- CAMS: units positive, `R%` = redemption → negate
+- KFIN: units already signed (positive = purchase, negative = redemption)
+Verified against actual data (179 txns, correct signs). If new data uses different conventions, the CASE in the view needs updating.
+
+### Postgres `%` escaping
+Whenever `params` is passed to `cur.execute`, any literal `%` in the SQL must be `%%`. Preferred approach now: use `starts_with()` or `LEFT()` / `position()` instead of `LIKE` where possible — zero escaping ambiguity.
+
+### Empty-string vs NULL in `client_key`
+`client_id()` only creates a client when at least one of PAN / guardian_pan is present. Rows with neither get `client_id = None` → folio has `client_id IS NULL`. Track via the orphan check above.
+
+---
+
+## 11. Verification queries
+
+```sql
+-- Client counts by source
+SELECT (SELECT count(*) FROM clients) AS total,
+       (SELECT count(DISTINCT client_id) FROM client_uccs) AS in_bse,
+       (SELECT count(DISTINCT client_id) FROM folios WHERE rta='CAMS') AS in_cams,
+       (SELECT count(DISTINCT client_id) FROM folios WHERE rta='KFIN') AS in_kfin;
+
+-- Transactions linked to schemes
+SELECT f.rta, count(*), count(t.scheme_id) AS linked
+FROM transactions t JOIN folios f ON f.folio_id = t.folio_id
+GROUP BY f.rta;
+
+-- SIPs linked
+SELECT source, count(*), count(scheme_id) AS has_scheme,
+       count(folio_id) AS has_folio, count(client_id) AS has_client
+FROM sips GROUP BY source ORDER BY source;
+
+-- NAV coverage per date
+SELECT nav_date, count(*) FROM nav
+WHERE nav_date >= '2026-12-20' GROUP BY nav_date ORDER BY nav_date;
+
+-- Holdings views sanity
+SELECT count(*) FROM v_client_holdings;
+SELECT count(*) FROM v_holdings_by_folio_scheme;
+
+-- Orphan check
+SELECT 'folios_no_client' AS check, count(*) FROM folios WHERE client_id IS NULL
+UNION ALL SELECT 'txns_no_scheme', count(*) FROM transactions WHERE scheme_id IS NULL
+UNION ALL SELECT 'sips_no_folio', count(*) FROM sips WHERE folio_id IS NULL;
+```
+
+---
+
+## 12. What's done / what's next
+
+### Done ✅
+- Full import pipeline — BSE, CAMS, KFin, NAV; order-independent
+- `link_all()` — transactions→schemes, SIPs cross-RTA via XSIP Regn No, KFin backfills
+- NAV write+read paths — DB-first, header-driven parser, worker syncs
+- Views — `v_transactions_signed`, `v_holdings_by_folio_scheme`, `v_client_holdings`
+- Pure service layer — `client_service`, `import_service`, `xirr_service`
+- Streamlit — Clients page (search, detail, portfolio with XIRR + 1-day diff, SIPs, transactions) + Upload page
+- Fixes 1–21 applied
+
+### To do (not started or partial)
+- **Family portfolio** — `client_family` / `client_family_member` tables existed in old app; not yet in new schema
+- **Brokerage page** — `cams_wbr77_brokerage` / `kfin_mfsd205_brokerage` linking (imports exist, no UI)
+- **AUM page** — `cams_wbr4_aum` / `kfin_mfsd203_aum` (imports exist, no UI)
+- **Capital Gains report** — FIFO cost basis, LTCG/STCG, PDF export
+- **Valuation report** — HTML/PDF with transactions + opening balance
+- **Background worker** — `background_worker.py` from old app; NAV sync tasks + mailback
+- **Mailback sync** — Gmail IMAP polling for CAMS/KFin ZIPs
+- **`amc_code_map`** — populate 11 AMCs from `bse_sip.amc_name` → `bse_scheme_master.amc_code` for 2-key joins (cleaner than name-normalisation for large datasets)
+- **BSE `client_code` → `client_id`** mapping UI — useful when starting from a BSE UCC
+
+---
+
+## 13. Quick-start from a clean DB
+
+```bash
+export DATABASE_URL="postgresql://$(whoami)@localhost/mfd"
+
+# Schema
+python3 init_db.py
+
+# Reference data
+python3 import_bse.py scheme /path/to/scheme_master.txt
+python3 import_bse.py client /path/to/client_master.xlsx
+python3 import_bse.py sip    /path/to/sip_master.xlsx
+
+# Per-RTA imports (any order)
+python3 import_cams.py wbr9  /path/to/wbr9.txt
+python3 import_cams.py wbr2  /path/to/wbr2.txt
+python3 import_cams.py wbr49 /path/to/wbr49.txt
+python3 import_kfin.py mfsd211 /path/to/mfsd211.txt
+python3 import_kfin.py mfsd201 /path/to/mfsd201.txt
+python3 import_kfin.py mfsd243 /path/to/mfsd243.txt
+
+# NAV
+python3 import_nav.py                      # today's live
+python3 import_nav.py 2026-12-23           # specific historical date
+
+# App
+pip install scipy   # required by xirr_service
+streamlit run streamlit/app.py
+```
+
+---
+
+## 14. Environment checklist
+
+- ✅ Python 3.12 in `.venv/`
+- ✅ `psycopg[binary]` — Postgres driver
+- ✅ `pandas` — DataFrame work
+- ✅ `streamlit` — UI
+- ✅ **`scipy`** — XIRR solver (commonly missing — verify with `pip show scipy`)
+- ✅ `requests` — AMFI HTTP
+- ✅ Postgres 16 running, `DATABASE_URL` set in shell before `streamlit run`
+
+---
+
+**Bottom line:** the pipeline is solid. Data flows: source files → source tables → unified (`clients` / `folios` / `transactions` / `sips`) → linked by `link_all` → queried by `client_service` → rendered by `app.py`. Any breakage is likely to be:
+1. Missing `scipy` → silent `None` XIRR
+2. Streamlit not restarted after a module edit
+3. Postgres `%` escaping in an inline SQL query
+4. Orphan rows (folio_id/client_id/scheme_id NULL) — use the verification queries in §11
