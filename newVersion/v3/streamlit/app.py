@@ -1,19 +1,19 @@
 """
 app.py — MFD Portfolio Intelligence (fresh rebuild)
 
-Two tabs:
-  1. Clients  — search, browse, view all folios for a client (CAMS + KFIN)
-  2. Upload   — file uploader that auto-detects the report type and
-                dispatches to import_bse / import_cams / import_kfin / import_nav
+Tabs:
+  1. Clients  — search, client detail (Portfolio/AUM, SIPs, Transactions)
+  2. Upload   — file uploader with auto-detect + override
 
 Depends on:
-  • client_service.py   (pure Python — no Streamlit)
-  • import_service.py   (pure Python — no Streamlit)
+  • common/client_service.py  (pure Python)
+  • common/import_service.py  (pure Python)
+  • common/xirr_service.py    (pure Python)
   • DATABASE_URL env var
 
 Run:
     export DATABASE_URL="postgresql://user@localhost/mfd"
-    streamlit run app.py
+    streamlit run streamlit/app.py
 """
 from __future__ import annotations
 
@@ -23,31 +23,35 @@ import sys
 import tempfile
 from pathlib import Path
 
-# Third-party imports FIRST — before adding v3/streamlit's parent to sys.path,
-# so a folder named "streamlit/" under the project root cannot shadow the
-# installed streamlit package.
+# Third-party imports FIRST (avoid local streamlit/ folder shadowing package)
 import pandas as pd
 import streamlit as st
 
 # ══════════════════════════════════════════════════════════════
-# PATH BOOTSTRAP — must run before local imports
+# PATH BOOTSTRAP
 # ══════════════════════════════════════════════════════════════
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent      # .../v3
 _COMMON_DIR   = _PROJECT_ROOT / "common"
 
 for _p in (str(_COMMON_DIR), str(_PROJECT_ROOT)):
     if _p not in sys.path:
-        sys.path.append(_p)      # append, not insert(0) — safer on name collision
+        sys.path.append(_p)
 
-# Ensure import_nav writes/reads nav_data under v3/, regardless of CWD
 os.environ.setdefault("NAV_TEXT_DIR", str(_PROJECT_ROOT / "nav_data"))
 
-# Local service imports — now resolvable
+# Local service imports (pure Python)
 from client_service import (
     list_clients,
     get_client,
     get_client_folios,
     get_client_summary,
+    ensure_holdings_views,
+    get_client_transactions,
+    get_client_portfolio,
+    get_client_portfolio_summary,
+    get_scheme_folio_breakdown,
+    get_client_sips,
+    get_client_pending_sips,
 )
 from import_service import (
     upload_bytes,
@@ -73,14 +77,20 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# ── Startup guard — fail early if DATABASE_URL is missing ─────
 if not os.environ.get("DATABASE_URL"):
     st.error(
         "**DATABASE_URL is not set.**  \n"
-        "Set it before running the app:  \n"
         "`export DATABASE_URL=\"postgresql://user@localhost/mfd\"`"
     )
     st.stop()
+
+# Ensure SQL views exist once per session
+if not st.session_state.get("holdings_views_ready"):
+    try:
+        ensure_holdings_views()
+        st.session_state["holdings_views_ready"] = True
+    except Exception as e:
+        st.warning(f"Could not ensure holdings views: {e}")
 
 
 # ══════════════════════════════════════════════════════════════
@@ -101,6 +111,61 @@ def _cached_folios(client_id: int) -> list[dict]:
     return get_client_folios(client_id=client_id)
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_portfolio(client_id: int) -> list[dict]:
+    return get_client_portfolio(client_id, with_xirr=True)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_portfolio_summary(client_id: int, portfolio: list[dict]) -> dict:
+    return get_client_portfolio_summary(client_id, portfolio=portfolio)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_scheme_folios(client_id: int, scheme_id: int) -> list[dict]:
+    return get_scheme_folio_breakdown(client_id, scheme_id)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_sips(client_id: int, include_ceased: bool) -> list[dict]:
+    return get_client_sips(client_id, include_ceased=include_ceased)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_transactions(client_id: int) -> list[dict]:
+    return get_client_transactions(client_id)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_pending_sips(client_id: int) -> list[dict]:
+    return get_client_pending_sips(client_id)
+
+
+# ══════════════════════════════════════════════════════════════
+# FORMATTERS
+# ══════════════════════════════════════════════════════════════
+def _fmt_inr(v) -> str:
+    try:
+        return f"₹ {float(v):,.2f}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _fmt_pct(v, decimals: int = 2) -> str:
+    if v is None:
+        return "—"
+    try:
+        return f"{float(v):.{decimals}f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _fmt_date(d) -> str:
+    if d is None:
+        return "—"
+    return d.strftime("%d-%m-%Y") if hasattr(d, "strftime") else str(d)
+
+
 # ══════════════════════════════════════════════════════════════
 # SIDEBAR
 # ══════════════════════════════════════════════════════════════
@@ -119,6 +184,7 @@ with st.sidebar:
 
     if st.button("🔄 Refresh data", use_container_width=True):
         st.cache_data.clear()
+        st.session_state.pop("holdings_views_ready", None)
         st.toast("Cache cleared — data reloaded.")
         st.rerun()
 
@@ -138,7 +204,7 @@ with st.sidebar:
 
 
 # ══════════════════════════════════════════════════════════════
-# TAB 1 — CLIENTS
+# PAGE 1 — CLIENTS
 # ══════════════════════════════════════════════════════════════
 def render_clients_page() -> None:
     st.header("Clients")
@@ -162,11 +228,9 @@ def render_clients_page() -> None:
     )
 
     clients = _cached_list_clients(search)
-
     if not clients:
         st.info("No clients match your search.")
         return
-
     st.caption(f"{len(clients)} client(s)")
 
     # ── Client list table ────────────────────────────────────
@@ -191,19 +255,17 @@ def render_clients_page() -> None:
             "Txns": c["total_txns"],
         })
 
-    df = pd.DataFrame(rows)
     st.dataframe(
-        df,
+        pd.DataFrame(rows),
         use_container_width=True,
         hide_index=True,
-        height=min(400, 40 + 35 * len(df)),
+        height=min(400, 40 + 35 * len(rows)),
     )
 
     st.divider()
 
-    # ── Client detail ────────────────────────────────────────
+    # ── Client selector ──────────────────────────────────────
     st.subheader("Client detail")
-
     options = {
         f"{c['name']}  ({c['pan'] or c['guardian_pan'] or 'no PAN'})  ·  "
         f"id={c['client_id']}": c
@@ -215,71 +277,389 @@ def render_clients_page() -> None:
         key="client_select",
     )
     selected = options[choice_label]
+    client_id = selected["client_id"]
 
     # ── Identity card ────────────────────────────────────────
     id_cols = st.columns(4)
     id_cols[0].markdown(f"**Name**  \n{selected['name']}")
     id_cols[1].markdown(f"**PAN**  \n`{selected['pan'] or '—'}`")
     id_cols[2].markdown(f"**Guardian PAN**  \n`{selected['guardian_pan'] or '—'}`")
-    id_cols[3].markdown(f"**client_id**  \n`{selected['client_id']}`")
+    id_cols[3].markdown(f"**client_id**  \n`{client_id}`")
 
-    # ── Folios ───────────────────────────────────────────────
-    folios = _cached_folios(selected["client_id"])
-
+    # ── Folios or pending SIPs ───────────────────────────────
+    folios = _cached_folios(client_id)
     if not folios:
-        st.info("This client has no folios yet.")
+        pending = _cached_pending_sips(client_id)
+        if pending:
+            st.warning("⏳ SIP registered — first installment pending")
+            st.dataframe(
+                pd.DataFrame([{
+                    "Scheme": p.get("scheme_name") or "—",
+                    "Amount": _fmt_inr(p.get("amount")),
+                    "Frequency": p.get("frequency_type") or "—",
+                    "Status": p.get("status") or "—",
+                    "Start Date": p.get("start_date") or "—",
+                } for p in pending]),
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.info("This client has no folios yet.")
         return
 
     cams_folios = [f for f in folios if f["rta"] == "CAMS"]
     kfin_folios = [f for f in folios if f["rta"] == "KFIN"]
 
-    st.markdown("#### Folios")
-
     f1, f2, f3 = st.columns(3)
     f1.metric("CAMS folios", len(cams_folios))
     f2.metric("KFIN folios", len(kfin_folios))
-    f3.metric("Total", len(folios))
+    f3.metric("Total folios", len(folios))
 
-    def _folio_table(rows: list[dict]) -> pd.DataFrame:
-        if not rows:
-            return pd.DataFrame(
-                columns=["Folio no", "AMC code", "Schemes", "Transactions"]
+    # ── Tabs ─────────────────────────────────────────────────
+    tab_portfolio, tab_sips, tab_transactions = st.tabs(
+        ["📈 Portfolio & AUM", "🔄 Active SIPs", "📜 Transactions"]
+    )
+
+    # ══════════════════════════════════════════════════════════
+    # TAB 1 — PORTFOLIO
+    # ══════════════════════════════════════════════════════════
+    with tab_portfolio:
+        with st.spinner("Computing holdings & XIRR…"):
+            portfolio = _cached_portfolio(client_id)
+            p_summary = _cached_portfolio_summary(client_id, portfolio)
+
+        if not portfolio:
+            st.info("No holdings (all positions have zero units).")
+        else:
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("Total Value", _fmt_inr(p_summary["total_value"]))
+            m2.metric("Total Invested", _fmt_inr(p_summary["total_invested"]))
+            m3.metric(
+                "Gain / Loss",
+                _fmt_inr(p_summary["total_gain"]),
+                delta=_fmt_pct(p_summary["total_gain_pct"]),
             )
-        return pd.DataFrame([{
-            "Folio no": f["folio_no"],
-            "AMC code": f["amc_code"],
-            "Schemes": f["scheme_count"],
-            "Transactions": f["txn_count"],
-        } for f in rows])
+            m4.metric(
+                "Portfolio XIRR",
+                _fmt_pct(p_summary["portfolio_xirr_pct"]),
+                help="Aggregated XIRR across all positions",
+            )
+            m5.metric("1-Day Diff", _fmt_inr(p_summary["total_one_day_diff"]))
 
-    tab_cams, tab_kfin = st.tabs([
-        f"CAMS ({len(cams_folios)})",
-        f"KFIN ({len(kfin_folios)})",
-    ])
+            if p_summary["unpriced_count"] > 0:
+                st.warning(
+                    f"⚠️ {p_summary['unpriced_count']} scheme(s) have no NAV — "
+                    "total value may be understated."
+                )
 
-    with tab_cams:
-        if cams_folios:
+            table_rows = []
+            for p in portfolio:
+                table_rows.append({
+                    "AMC": p.get("amc_name") or "—",
+                    "Scheme": p["scheme_name"] or "—",
+                    "ISIN": p["isin"] or "—",
+                    "Folios": p["folio_count"],
+                    "Units": round(p["units"], 4) if p["units"] is not None else None,
+                    "Invested": round(p["invested"], 2),
+                    "Current Value": (
+                        round(p["current_value"], 2)
+                        if p["current_value"] is not None else None
+                    ),
+                    "Gain / Loss": round(p["gain_loss"], 2),
+                    "Gain %": (
+                        round(p["gain_loss_pct"], 2)
+                        if p["gain_loss_pct"] is not None else None
+                    ),
+                    "XIRR %": (
+                        round(p["xirr_pct"], 2)
+                        if p["xirr_pct"] is not None else None
+                    ),
+                    "1D Diff": (
+                        round(p["one_day_diff"], 2)
+                        if p["one_day_diff"] is not None else None
+                    ),
+                    "Current NAV": (
+                        round(p["current_nav"], 4)
+                        if p["current_nav"] is not None else None
+                    ),
+                    "NAV Date": _fmt_date(p.get("latest_nav_date")),
+                    "% Portfolio": round(p["portfolio_pct"], 2),
+                })
+
             st.dataframe(
-                _folio_table(cams_folios),
+                pd.DataFrame(table_rows),
                 use_container_width=True,
                 hide_index=True,
+                height=min(500, 40 + 35 * len(table_rows)),
+                column_config={
+                    "Invested":      st.column_config.NumberColumn(format="₹ %.2f"),
+                    "Current Value": st.column_config.NumberColumn(format="₹ %.2f"),
+                    "Gain / Loss":   st.column_config.NumberColumn(format="₹ %.2f"),
+                    "Gain %":        st.column_config.NumberColumn(format="%.2f%%"),
+                    "XIRR %":        st.column_config.NumberColumn(format="%.2f%%"),
+                    "1D Diff":       st.column_config.NumberColumn(format="₹ %.2f"),
+                    "Current NAV":   st.column_config.NumberColumn(format="%.4f"),
+                    "% Portfolio":   st.column_config.NumberColumn(format="%.2f%%"),
+                    "Units":         st.column_config.NumberColumn(format="%.4f"),
+                },
             )
-        else:
-            st.info("No CAMS folios.")
 
-    with tab_kfin:
-        if kfin_folios:
+            # ── Scheme drill-down ──
+            st.divider()
+            scheme_opts = {
+                f"{p['scheme_name'] or p['product_codes'] or '—'}  ·  "
+                f"{_fmt_inr(p['current_value'])}": p
+                for p in portfolio
+            }
+            selected_scheme_label = st.selectbox(
+                "Drill into scheme",
+                ["—"] + list(scheme_opts.keys()),
+                key="scheme_drill_select",
+            )
+
+            if selected_scheme_label != "—":
+                p = scheme_opts[selected_scheme_label]
+                scheme_id = p["scheme_id"]
+
+                fb = _cached_scheme_folios(client_id, scheme_id)
+                if fb:
+                    st.markdown(f"**Per-folio breakdown — {p['scheme_name']}**")
+                    fb_rows = [{
+                        "RTA": f["rta"],
+                        "Folio": f["folio_no"],
+                        "AMC": f["amc_code"],
+                        "Units": round(float(f["units"] or 0), 4),
+                        "Invested": round(float(f["net_cash_invested"] or 0), 2),
+                        "Current Value": (
+                            round(float(f["current_value"] or 0), 2)
+                            if f["current_value"] is not None else None
+                        ),
+                        "Current NAV": (
+                            round(float(f["latest_nav"] or 0), 4)
+                            if f["latest_nav"] is not None else None
+                        ),
+                        "NAV Date": _fmt_date(f.get("latest_nav_date")),
+                    } for f in fb]
+                    st.dataframe(
+                        pd.DataFrame(fb_rows),
+                        use_container_width=True,
+                        hide_index=True,
+                        column_config={
+                            "Invested":      st.column_config.NumberColumn(format="₹ %.2f"),
+                            "Current Value": st.column_config.NumberColumn(format="₹ %.2f"),
+                            "Current NAV":   st.column_config.NumberColumn(format="%.4f"),
+                            "Units":         st.column_config.NumberColumn(format="%.4f"),
+                        },
+                    )
+
+                scheme_txns = get_client_transactions(client_id, scheme_id=scheme_id)
+                st.markdown(f"**Transactions — {p['scheme_name']}**")
+                if scheme_txns:
+                    txn_rows = [{
+                        "Date": _fmt_date(t.get("trade_date")),
+                        "RTA": t["rta"],
+                        "Folio": t["folio_no"],
+                        "Type": t["txn_type"] or "—",
+                        "Trxn No": t["trxn_no"] or "—",
+                        "Units": (
+                            round(float(t["signed_units"]), 4)
+                            if t["signed_units"] is not None else None
+                        ),
+                        "NAV": (
+                            round(float(t["nav"]), 4)
+                            if t["nav"] is not None else None
+                        ),
+                        "Amount": (
+                            round(float(t["amount"]), 2)
+                            if t["amount"] is not None else None
+                        ),
+                    } for t in scheme_txns]
+                    st.dataframe(
+                        pd.DataFrame(txn_rows),
+                        use_container_width=True,
+                        hide_index=True,
+                        column_config={
+                            "Units":  st.column_config.NumberColumn(format="%.4f"),
+                            "NAV":    st.column_config.NumberColumn(format="%.4f"),
+                            "Amount": st.column_config.NumberColumn(format="₹ %.2f"),
+                        },
+                    )
+                else:
+                    st.info("No transactions for this scheme.")
+
+            # ── Folios (CAMS / KFIN) ──
+            with st.expander("📁 All folios", expanded=False):
+                def _folio_table(rows: list[dict]) -> pd.DataFrame:
+                    if not rows:
+                        return pd.DataFrame(
+                            columns=["Folio no", "AMC code", "Schemes", "Transactions"]
+                        )
+                    return pd.DataFrame([{
+                        "Folio no": f["folio_no"],
+                        "AMC code": f["amc_code"],
+                        "Schemes": f["scheme_count"],
+                        "Transactions": f["txn_count"],
+                    } for f in rows])
+
+                t_cams, t_kfin = st.tabs([
+                    f"CAMS ({len(cams_folios)})",
+                    f"KFIN ({len(kfin_folios)})",
+                ])
+                with t_cams:
+                    if cams_folios:
+                        st.dataframe(
+                            _folio_table(cams_folios),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+                    else:
+                        st.info("No CAMS folios.")
+                with t_kfin:
+                    if kfin_folios:
+                        st.dataframe(
+                            _folio_table(kfin_folios),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+                    else:
+                        st.info("No KFIN folios.")
+
+    # ══════════════════════════════════════════════════════════
+    # TAB 2 — SIPs
+    # ══════════════════════════════════════════════════════════
+    with tab_sips:
+        include_ceased = st.toggle(
+            "Show ceased / closed SIPs",
+            value=False,
+            key="sips_include_ceased",
+        )
+        sips = _cached_sips(client_id, include_ceased)
+
+        if not sips:
+            st.info("No SIPs registered for this client.")
+        else:
+            active_statuses = ("ACTIVE", "LIVE SIP", "REGISTERED")
+            active_count = sum(
+                1 for s in sips
+                if (s.get("status") or "").strip().upper() in active_statuses
+            )
+            total_monthly = sum(
+                float(s.get("amount") or 0) for s in sips
+                if (s.get("status") or "").strip().upper() in active_statuses
+            )
+
+            s1, s2, s3 = st.columns(3)
+            s1.metric("Total SIPs", len(sips))
+            s2.metric("Active SIPs", active_count)
+            s3.metric("Monthly Commitment", _fmt_inr(total_monthly))
+
+            sources = sorted({s["display_source"] for s in sips})
+            st.caption(
+                "Sources: " + " | ".join(
+                    f"{src}: {sum(1 for s in sips if s['display_source'] == src)}"
+                    for src in sources
+                )
+            )
+
+            sip_rows = [{
+                "Source": s["display_source"],
+                "Scheme": s.get("scheme_name") or "—",
+                "Folio": s.get("folio_no") or "—",
+                "Amount": round(float(s.get("amount") or 0), 2),
+                "Frequency": s.get("frequency_type") or "—",
+                "Status": s.get("status") or "—",
+                "Regn No": s.get("regn_no") or "—",
+            } for s in sips]
+
             st.dataframe(
-                _folio_table(kfin_folios),
+                pd.DataFrame(sip_rows),
                 use_container_width=True,
                 hide_index=True,
+                column_config={
+                    "Amount": st.column_config.NumberColumn(format="₹ %.2f"),
+                },
             )
+
+    # ══════════════════════════════════════════════════════════
+    # TAB 3 — TRANSACTIONS
+    # ══════════════════════════════════════════════════════════
+    with tab_transactions:
+        txns = _cached_transactions(client_id)
+        if not txns:
+            st.info("No transactions found for this client.")
         else:
-            st.info("No KFIN folios.")
+            fc1, fc2, fc3 = st.columns(3)
+            with fc1:
+                rta_opts = ["All"] + sorted({t["rta"] for t in txns if t["rta"]})
+                rta_filter = st.selectbox("RTA", rta_opts, key="txn_rta_filter")
+            with fc2:
+                folio_opts = ["All"] + sorted({
+                    f"{t['rta']} · {t['folio_no']}" for t in txns
+                })
+                folio_filter = st.selectbox("Folio", folio_opts, key="txn_folio_filter")
+            with fc3:
+                scheme_opts = sorted({
+                    (t["scheme_name"] or t["product_code"] or "—")
+                    for t in txns
+                })
+                scheme_opts = ["All"] + scheme_opts
+                scheme_filter = st.selectbox("Scheme", scheme_opts, key="txn_scheme_filter")
+
+            filtered = txns
+            if rta_filter != "All":
+                filtered = [t for t in filtered if t["rta"] == rta_filter]
+            if folio_filter != "All":
+                rta_part, folio_part = folio_filter.split(" · ", 1)
+                filtered = [
+                    t for t in filtered
+                    if t["rta"] == rta_part and t["folio_no"] == folio_part
+                ]
+            if scheme_filter != "All":
+                filtered = [
+                    t for t in filtered
+                    if (t["scheme_name"] or t["product_code"] or "—") == scheme_filter
+                ]
+
+            st.caption(f"{len(filtered)} transaction(s)")
+
+            if filtered:
+                txn_rows = [{
+                    "Date": _fmt_date(t.get("trade_date")),
+                    "RTA": t["rta"],
+                    "Folio": t["folio_no"],
+                    "Scheme": t["scheme_name"] or t["product_code"] or "—",
+                    "ISIN": t["isin"] or "—",
+                    "Type": t["txn_type"] or "—",
+                    "Trxn No": t["trxn_no"] or "—",
+                    "Units": (
+                        round(float(t["signed_units"]), 4)
+                        if t["signed_units"] is not None else None
+                    ),
+                    "NAV": (
+                        round(float(t["nav"]), 4)
+                        if t["nav"] is not None else None
+                    ),
+                    "Amount": (
+                        round(float(t["amount"]), 2)
+                        if t["amount"] is not None else None
+                    ),
+                } for t in filtered]
+
+                st.dataframe(
+                    pd.DataFrame(txn_rows),
+                    use_container_width=True,
+                    hide_index=True,
+                    height=min(600, 40 + 35 * len(txn_rows)),
+                    column_config={
+                        "Units":  st.column_config.NumberColumn(format="%.4f"),
+                        "NAV":    st.column_config.NumberColumn(format="%.4f"),
+                        "Amount": st.column_config.NumberColumn(format="₹ %.2f"),
+                    },
+                )
 
 
 # ══════════════════════════════════════════════════════════════
-# TAB 2 — UPLOAD
+# PAGE 2 — UPLOAD
 # ══════════════════════════════════════════════════════════════
 def render_upload_page() -> None:
     st.header("Upload data file")
@@ -289,7 +669,6 @@ def render_upload_page() -> None:
         "the file's header row. If detection is ambiguous, override it below."
     )
 
-    # ── Report type override ─────────────────────────────────
     reports = list_supported_reports()
     grouped: dict[str, list[dict]] = {}
     for r in reports:
@@ -320,17 +699,15 @@ def render_upload_page() -> None:
 
     st.divider()
 
-    # ── File uploader ────────────────────────────────────────
     uploaded = st.file_uploader(
         "Choose a file",
-        type=None,          # accept any — importer detects by content
+        type=None,
         key="uploader",
     )
 
     if uploaded is None:
         return
 
-    # ── Preview ──────────────────────────────────────────────
     try:
         head = uploaded.getvalue()[:2000]
         try:
@@ -347,7 +724,6 @@ def render_upload_page() -> None:
     with st.expander("Preview (first few lines)", expanded=False):
         st.code(first_lines or "(empty)", language="text")
 
-    # ── Detect report ────────────────────────────────────────
     hint = st.session_state.get("report_hint")
 
     if hint:
@@ -377,7 +753,6 @@ def render_upload_page() -> None:
 
     st.info(f"**Will import as:** {detected_label}")
 
-    # ── Import button ────────────────────────────────────────
     if st.button(
         "⬆️ Import",
         type="primary",
@@ -411,7 +786,6 @@ def render_upload_page() -> None:
                     + ", ".join(result["ignored"])
                 )
 
-            # Clear override + caches so the Clients page reflects new data
             st.session_state.pop("report_hint", None)
             st.cache_data.clear()
             st.toast("Import complete — caches cleared. Go to Clients to see changes.")
