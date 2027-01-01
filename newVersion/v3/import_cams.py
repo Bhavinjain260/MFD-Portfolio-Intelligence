@@ -232,7 +232,9 @@ REPORTS = {
     "wbr2": (load_wbr2, "TRXNNO", "cams_wbr2_transaction", ("amc_code", "folio_no", "trxnno")),
     "wbr49": (load_wbr49, "AUTO_TRNO", "cams_wbr49_sip", ("auto_trno", "folio_no")),
     "wbr77": (load_wbr77, "TRXN_NO", "cams_wbr77_brokerage",
-              ("trxn_no", "folio_no", "brokerage_accrual_month")),
+              ("trxn_no", "folio_no", "brokerage_accrual_month",
+               "brkage_type", "defer_no_of_installment",
+               "pay_installment_no", "brkage_from", "brkage_to")),
     "wbr4": (load_wbr4, "FOLIOCHK", "cams_wbr4_aum", ("foliochk", "product", "rep_date", "amc_code")),
 }
 

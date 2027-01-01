@@ -736,7 +736,7 @@ CREATE TABLE IF NOT EXISTS cams_wbr77_brokerage (
         prev_trxn_date              TEXT,
         imported_at                 TIMESTAMPTZ DEFAULT now(),
         upload_batch                    TEXT,
-        UNIQUE(trxn_no, folio_no, brokerage_accrual_month)
+        UNIQUE NULLS NOT DISTINCT (trxn_no, folio_no, brokerage_accrual_month, brkage_type)
     );
 """
 
@@ -1058,6 +1058,20 @@ CREATE TABLE IF NOT EXISTS sync_credentials (
     value       TEXT NOT NULL,
     updated_at  TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
     );
+    
+CREATE TABLE IF NOT EXISTS brokerage_receipts (
+    id            BIGSERIAL PRIMARY KEY,
+    rta           TEXT NOT NULL,
+    amc_code      TEXT NOT NULL,
+    month_key     TEXT NOT NULL,          -- 'YYYY-MM'
+    amount        NUMERIC(20,2) NOT NULL,
+    received_date DATE,
+    reference     TEXT,
+    notes         TEXT,
+    created_at    TIMESTAMPTZ DEFAULT now(),
+    updated_at    TIMESTAMPTZ DEFAULT now(),
+    UNIQUE (rta, amc_code, month_key)
+);
 """
 
 # Cleaned, linked data: clients, folios, schemes, transactions
@@ -1213,6 +1227,8 @@ CREATE INDEX IF NOT EXISTS idx_kfin_txn_sipregslno  ON kfin_mfsd201_transaction 
     WHERE sipregslno IS NOT NULL AND sipregslno <> '';
 CREATE INDEX IF NOT EXISTS idx_kfin_sip_regslno     ON kfin_mfsd243_sip (reg_slno)
     WHERE reg_slno IS NOT NULL AND reg_slno <> '';
+    
+
 """
 
 

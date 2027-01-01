@@ -76,7 +76,47 @@ from brokerage_service import (
     get_brokerage_by_rta,
     get_brokerage_by_amc,
     get_brokerage_by_client,
+    list_receipts,
+    upsert_receipt,
+    delete_receipt,
+    get_receipts_reconciliation,
 )
+
+from sub_broker_service import (
+    list_sub_brokers,
+    create_sub_broker,
+    update_sub_broker,
+    delete_sub_broker,
+    assign_clients,
+    unassign_client,
+    get_clients_for_sub_broker,
+    get_sharing_summary,
+    get_sharing_detail,
+    get_total_unassigned_brokerage,
+    record_payout,
+    list_payouts,
+    delete_payout,
+    get_payout,
+    ensure_sub_broker_tables,
+)
+
+
+# And these @st.cache_data wrappers (near _cached_no_redemption):
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_client_brokerage(client_id: int) -> list[dict]:
+    return get_client_brokerage(client_id)
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_client_brokerage_summary(client_id: int) -> dict:
+    return get_client_brokerage_summary(client_id)
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_brokerage_months(client_id) -> list[str]:
+    return get_available_brokerage_months(client_id=client_id)
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_brokerage_by_month(client_id) -> list[dict]:
+    return get_brokerage_by_month(client_id=client_id)
 
 
 logging.basicConfig(
@@ -207,6 +247,38 @@ def _cached_brokerage_by_amc(client_id) -> list[dict]:
 def _cached_firm_brokerage(month) -> list[dict]:
     return get_firm_brokerage(month=month)
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_receipts(month) -> list[dict]:
+    return list_receipts(month_key=month)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_receipts_reconciliation(month) -> list[dict]:
+    return get_receipts_reconciliation(month)
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_sub_brokers() -> list[dict]:
+    return list_sub_brokers()
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_sharing_summary(period_type: str, period_key: str) -> list[dict]:
+    return get_sharing_summary(period_type, period_key)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_sharing_detail(sb_id: int, period_type: str, period_key: str) -> list[dict]:
+    return get_sharing_detail(sb_id, period_type, period_key)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_sub_broker_clients(sb_id: int) -> list[dict]:
+    return get_clients_for_sub_broker(sb_id)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_payouts(sb_id=None, period_type=None, period_key=None) -> list[dict]:
+    return list_payouts(sb_id=sb_id, period_type=period_type, period_key=period_key)
 
 # ══════════════════════════════════════════════════════════════
 # FORMATTERS
@@ -1392,10 +1464,163 @@ def render_brokerage_page() -> None:
                 },
             )
 
+    # ══════════════════════════════════════════════════════════
+    # MANUAL BROKERAGE RECEIPTS — reconciliation ledger
+    # ══════════════════════════════════════════════════════════
     st.divider()
+    st.markdown("### 📝 Manual Brokerage Receipts")
+    st.caption(
+        "Record brokerage you've received from AMCs. Compare against "
+        "calculated brokerage (WBR77 / MFSD205) to reconcile."
+    )
 
-    # ── Top clients ──
-    st.markdown("### 👥 Top Clients by Brokerage")
+    # ── Form to add/update a receipt ──
+    with st.expander("➕ Record a Receipt", expanded=False):
+        with st.form("brokerage_receipt_form", clear_on_submit=True):
+            rc1, rc2, rc3 = st.columns(3)
+            with rc1:
+                r_month = st.selectbox(
+                    "Month", months,
+                    key="brk_receipt_month",
+                )
+                r_rta = st.selectbox(
+                    "RTA", ["CAMS", "KFIN"],
+                    key="brk_receipt_rta",
+                )
+            with rc2:
+                r_amc = st.text_input(
+                    "AMC Code", placeholder="e.g. G, H, 105",
+                    key="brk_receipt_amc",
+                )
+                r_amount = st.number_input(
+                    "Amount Received (₹)",
+                    min_value=0.0, step=100.0,
+                    format="%.2f",
+                    key="brk_receipt_amount",
+                )
+            with rc3:
+                r_date = st.date_input(
+                    "Received Date",
+                    key="brk_receipt_date",
+                )
+                r_ref = st.text_input(
+                    "Reference (UTR / Cheque / Statement ID)",
+                    key="brk_receipt_ref",
+                )
+            r_notes = st.text_input("Notes (optional)", key="brk_receipt_notes")
+
+            if st.form_submit_button("💾 Save Receipt", type="primary"):
+                if not r_amc.strip():
+                    st.error("AMC Code is required.")
+                elif r_amount <= 0:
+                    st.error("Amount must be positive.")
+                else:
+                    upsert_receipt(
+                        rta=r_rta,
+                        amc_code=r_amc.strip(),
+                        month_key=r_month,
+                        amount=r_amount,
+                        received_date=r_date.strftime("%Y-%m-%d") if r_date else None,
+                        reference=r_ref,
+                        notes=r_notes,
+                    )
+                    st.success(f"Recorded ₹{r_amount:,.2f} for {r_rta} / {r_amc} / {r_month}")
+                    st.cache_data.clear()
+                    st.rerun()
+
+    # ── All receipts table ──
+    all_receipts = _cached_receipts(None)
+    if not all_receipts:
+        st.info("No receipts recorded yet. Use the form above to add one.")
+    else:
+        with st.expander(f"📋 All Receipts ({len(all_receipts)})", expanded=False):
+            rec_df = pd.DataFrame([{
+                "Month":         r["month_key"],
+                "RTA":           r["rta"],
+                "AMC Code":      r["amc_code"],
+                "Amount":        round(float(r["amount"]), 2),
+                "Received Date": r.get("received_date") or "—",
+                "Reference":     r.get("reference") or "—",
+                "Notes":         r.get("notes") or "—",
+            } for r in all_receipts])
+
+            st.dataframe(
+                rec_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Amount": st.column_config.NumberColumn(format="₹ %.2f"),
+                },
+            )
+
+            # Delete option
+            del_opts = {f"#{r['id']} — {r['month_key']} {r['rta']} {r['amc_code']} "
+                        f"(₹{float(r['amount']):,.2f})": r["id"]
+                        for r in all_receipts}
+            del_sel = st.selectbox(
+                "Delete a receipt",
+                ["—"] + list(del_opts.keys()),
+                key="brk_receipt_del_sel",
+            )
+            if del_sel != "—" and st.button("🗑️ Delete", key="brk_receipt_del_btn"):
+                delete_receipt(del_opts[del_sel])
+                st.success("Deleted.")
+                st.cache_data.clear()
+                st.rerun()
+
+    # ── Reconciliation for a month ──
+    st.markdown("#### 🔍 Reconciliation by Month")
+    recon_month = st.selectbox(
+        "Select Month to reconcile",
+        months,
+        key="brk_recon_month",
+    )
+
+    recon_rows = _cached_receipts_reconciliation(recon_month)
+
+    if not recon_rows:
+        st.info(f"No calculated or received brokerage for {recon_month}.")
+    else:
+        total_calc = sum(r["Calculated"] or 0 for r in recon_rows)
+        total_recv = sum(r["Received"] or 0 for r in recon_rows
+                         if r["Received"] is not None)
+        total_diff = total_recv - total_calc
+
+        matched = sum(1 for r in recon_rows if r["Status"] == "matched")
+        pending = sum(1 for r in recon_rows if r["Status"] == "pending")
+        mismatched = sum(1 for r in recon_rows
+                        if r["Status"] in ("under", "over"))
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Calculated", _fmt_inr(total_calc))
+        k2.metric("Received", _fmt_inr(total_recv))
+        k3.metric("Difference", _fmt_inr(total_diff),
+                  delta_color="normal" if total_diff >= 0 else "inverse")
+        k4.metric("Status",
+                  f"{matched} ✓ · {mismatched} ⚠ · {pending} ⏳")
+
+        st.dataframe(
+            pd.DataFrame(recon_rows),
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Calculated": st.column_config.NumberColumn(format="₹ %.2f"),
+                "Received":   st.column_config.NumberColumn(format="₹ %.2f"),
+                "Diff":       st.column_config.NumberColumn(format="₹ %.2f"),
+            },
+        )
+
+        # Colour-coded hint
+        if mismatched:
+            st.warning(
+                f"⚠️ {mismatched} AMC(s) have a mismatch between calculated "
+                f"and received. Review 'under'/'over' status rows above."
+            )
+        if pending:
+            st.info(
+                f"⏳ {pending} AMC(s) haven't had a receipt recorded yet for "
+                f"{recon_month}."
+            )
     client_rows = get_brokerage_by_client(top=20, month=month_filter)
     if client_rows:
         client_df = pd.DataFrame(client_rows).rename(columns={
@@ -1486,6 +1711,411 @@ def render_brokerage_page() -> None:
             "text/csv",
             key=f"brk_page_dl_{month_filter or 'all'}",
         )
+
+    # ══════════════════════════════════════════════════════════
+    # SUB-BROKERS — management + sharing report
+    # ══════════════════════════════════════════════════════════
+    ensure_sub_broker_tables()
+
+    st.divider()
+    st.markdown("### 🏷️ Sub-Brokers")
+    st.caption(
+        "Create sub-brokers, set their sharing %, assign clients, and view "
+        "the brokerage share owed each month/year."
+    )
+
+    # ── Create ──
+    with st.expander("➕ Create Sub-Broker", expanded=False):
+        with st.form("create_sb_form", clear_on_submit=True):
+            c1, c2 = st.columns(2)
+            with c1:
+                sb_name = st.text_input("Name *", key="sb_new_name")
+                sb_email = st.text_input("Email", key="sb_new_email")
+                sb_phone = st.text_input("Phone", key="sb_new_phone")
+            with c2:
+                sb_pct = st.number_input(
+                    "Sharing % *", 0.0, 100.0, 50.0, 1.0,
+                    key="sb_new_pct",
+                    help="Percent of brokerage on this sub-broker's clients "
+                         "that goes to them",
+                )
+                sb_notes = st.text_input("Notes", key="sb_new_notes")
+
+            if st.form_submit_button("Create Sub-Broker", type="primary"):
+                if not sb_name.strip():
+                    st.error("Name is required.")
+                else:
+                    create_sub_broker(sb_name, sb_email, sb_phone, sb_pct, sb_notes)
+                    st.success(f"Created: {sb_name}")
+                    st.cache_data.clear()
+                    st.rerun()
+
+    sbs = _cached_sub_brokers()
+    if not sbs:
+        st.info("No sub-brokers yet. Create one above.")
+    else:
+        # ── List ──
+        st.dataframe(
+            pd.DataFrame([{
+                "ID":             s["id"],
+                "Name":           s["name"],
+                "Email":          s["email"] or "—",
+                "Phone":          s["phone"] or "—",
+                "Sharing %":      float(s["sharing_pct"]),
+                "Clients":        s["client_count"],
+                "Active":         "✅" if s["is_active"] else "❌",
+                "Notes":          s["notes"] or "—",
+            } for s in sbs]),
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Sharing %": st.column_config.NumberColumn(format="%.2f%%"),
+            },
+        )
+
+        # ── Client assignment ──
+        st.markdown("#### 🎯 Client Assignment")
+        sb_opts = {f"{s['name']} ({float(s['sharing_pct']):.0f}% · {s['client_count']} clients)": s["id"]
+                   for s in sbs}
+        sel_label = st.selectbox("Select Sub-Broker", list(sb_opts.keys()),
+                                 key="sb_assign_sel")
+        sel_sb_id = sb_opts[sel_label]
+
+        assigned = _cached_sub_broker_clients(sel_sb_id)
+
+        ac1, ac2 = st.columns([3, 2])
+        with ac1:
+            st.markdown(f"**Assigned clients ({len(assigned)})**")
+            if assigned:
+                st.dataframe(
+                    pd.DataFrame([{
+                        "client_id": c["client_id"],
+                        "Name":      c["name"],
+                        "PAN":       c["pan"] or c["guardian_pan"] or "—",
+                    } for c in assigned]),
+                    use_container_width=True, hide_index=True,
+                )
+            else:
+                st.caption("No clients assigned yet.")
+
+        with ac2:
+            st.markdown("**Add clients**")
+            all_clients = _cached_list_clients("")  # search=""
+            assigned_ids = {c["client_id"] for c in assigned}
+            addable = [c for c in all_clients if c["client_id"] not in assigned_ids]
+            add_opts = {
+                f"{c['name']}  ({c['pan'] or c['guardian_pan'] or 'no PAN'})  ·  id={c['client_id']}": c["client_id"]
+                for c in addable
+            }
+            picked = st.multiselect(
+                "Select clients",
+                list(add_opts.keys()),
+                key=f"sb_add_ms_{sel_sb_id}",
+            )
+            if st.button("➕ Assign", key=f"sb_assign_btn_{sel_sb_id}",
+                         type="primary"):
+                cids = [add_opts[p] for p in picked]
+                if cids:
+                    assign_clients(sel_sb_id, cids)
+                    st.success(f"Assigned {len(cids)} client(s).")
+                    st.cache_data.clear()
+                    st.rerun()
+                else:
+                    st.warning("Select at least one client.")
+
+        # ── Edit / delete ──
+        st.markdown("#### ⚙️ Edit or Delete")
+        edit_label = st.selectbox("Select Sub-Broker to edit",
+                                  list(sb_opts.keys()), key="sb_edit_sel")
+        edit_sb_id = sb_opts[edit_label]
+        edit_row = next(s for s in sbs if s["id"] == edit_sb_id)
+
+        with st.form(f"edit_sb_{edit_sb_id}"):
+            ec1, ec2 = st.columns(2)
+            with ec1:
+                new_name  = st.text_input("Name", value=edit_row["name"])
+                new_email = st.text_input("Email", value=edit_row["email"] or "")
+                new_phone = st.text_input("Phone", value=edit_row["phone"] or "")
+            with ec2:
+                new_pct = st.number_input(
+                    "Sharing %", 0.0, 100.0,
+                    float(edit_row["sharing_pct"]), 1.0,
+                )
+                new_active = st.checkbox("Active", value=bool(edit_row["is_active"]))
+                new_notes  = st.text_input("Notes", value=edit_row["notes"] or "")
+            if st.form_submit_button("💾 Save Changes", type="primary"):
+                update_sub_broker(
+                    edit_sb_id,
+                    name=new_name, email=new_email, phone=new_phone,
+                    sharing_pct=new_pct,
+                    is_active=1 if new_active else 0,
+                    notes=new_notes,
+                )
+                st.success("Updated.")
+                st.cache_data.clear()
+                st.rerun()
+
+        if st.button("🗑️ Delete Sub-Broker", key=f"del_sb_{edit_sb_id}"):
+            delete_sub_broker(edit_sb_id)
+            st.success("Deleted.")
+            st.cache_data.clear()
+            st.rerun()
+
+        # ── Remove a client from current selection ──
+        if assigned:
+            st.markdown("**Remove a client assignment**")
+            rem_opts = {
+                f"{c['name']}  (id={c['client_id']})": c["client_id"]
+                for c in assigned
+            }
+            rem_pick = st.selectbox(
+                "Client to unassign",
+                list(rem_opts.keys()),
+                key=f"sb_unassign_sel_{sel_sb_id}",
+            )
+            if st.button("Remove", key=f"sb_unassign_btn_{sel_sb_id}"):
+                unassign_client(sel_sb_id, rem_opts[rem_pick])
+                st.success("Removed.")
+                st.cache_data.clear()
+                st.rerun()
+
+    # ══════════════════════════════════════════════════════════
+    # SUB-BROKER SHARING REPORT
+    # ══════════════════════════════════════════════════════════
+    st.divider()
+    st.markdown("### 💹 Sub-Broker Sharing Report")
+    st.caption(
+        "Brokerage generated on assigned clients, split by each sub-broker's "
+        "sharing %. Record transfers here."
+    )
+
+    sbs = _cached_sub_brokers()
+    if not sbs:
+        st.info("Create sub-brokers and assign clients first.")
+    else:
+        # Period picker
+        months = _cached_brokerage_months(None)
+        if not months:
+            st.info("No brokerage data yet.")
+        else:
+            pc1, pc2 = st.columns([1, 2])
+            with pc1:
+                period_type = st.radio(
+                    "Period",
+                    ["Monthly", "Yearly"],
+                    horizontal=True,
+                    key="sb_period_type",
+                )
+            period_type_key = "month" if period_type == "Monthly" else "year"
+
+            years = sorted({m[:4] for m in months if m}, reverse=True)
+            with pc2:
+                if period_type_key == "month":
+                    period_key = st.selectbox("Month", months, key="sb_month_pick")
+                else:
+                    period_key = st.selectbox("Year", years, key="sb_year_pick")
+
+            period_label = (
+                period_key if period_type_key == "month"
+                else f"Year {period_key}"
+            )
+
+            # Compute summary
+            summary_rows = _cached_sharing_summary(period_type_key, period_key)
+
+            if not summary_rows:
+                st.info(f"No assigned-client brokerage for {period_label}.")
+            else:
+                total_sb_share = sum(r["sub_broker_share"] for r in summary_rows)
+                total_my_share = sum(r["my_share"] for r in summary_rows)
+                total_brok     = sum(r["total_brokerage"] for r in summary_rows)
+                unassigned     = get_total_unassigned_brokerage(
+                    period_type_key, period_key
+                )
+
+                kc1, kc2, kc3, kc4 = st.columns(4)
+                kc1.metric("Total Brokerage (assigned)",
+                           _fmt_inr(total_brok))
+                kc2.metric("Sub-Brokers' Share", _fmt_inr(total_sb_share))
+                kc3.metric("Your Share", _fmt_inr(total_my_share))
+                kc4.metric("Unassigned", _fmt_inr(unassigned),
+                           help="Brokerage from clients not assigned to any sub-broker")
+
+                # Load payouts for this period to show transfer status
+                payouts_period = _cached_payouts(
+                    sb_id=None,
+                    period_type=period_type_key,
+                    period_key=period_key,
+                )
+                payout_map = {p["sub_broker_id"]: p for p in payouts_period}
+
+                # Summary table
+                display_rows = []
+                for r in summary_rows:
+                    pay = payout_map.get(r["sub_broker_id"], {})
+                    transferred = float(pay.get("transferred_amount") or 0)
+                    display_rows.append({
+                        "Sub-Broker":       r["name"],
+                        "Sharing %":        r["sharing_pct"],
+                        "Clients":          r["clients"],
+                        "Transactions":     r["txn_count"],
+                        "Total Brokerage":  r["total_brokerage"],
+                        "Sub-Broker Share": r["sub_broker_share"],
+                        "My Share":         r["my_share"],
+                        "Transferred":      transferred,
+                        "Status":           (pay.get("status") or "pending").upper(),
+                        "Transfer Date":    pay.get("transfer_date") or "—",
+                    })
+
+                st.dataframe(
+                    pd.DataFrame(display_rows),
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Sharing %":        st.column_config.NumberColumn(format="%.2f%%"),
+                        "Total Brokerage":  st.column_config.NumberColumn(format="₹ %.2f"),
+                        "Sub-Broker Share": st.column_config.NumberColumn(format="₹ %.2f"),
+                        "My Share":         st.column_config.NumberColumn(format="₹ %.2f"),
+                        "Transferred":      st.column_config.NumberColumn(format="₹ %.2f"),
+                    },
+                )
+
+                # ── Record transfer ──
+                st.markdown("#### 💸 Record / Update Transfer")
+
+                sb_pick_opts = {
+                    f"{r['name']}  (share: ₹{r['sub_broker_share']:,.2f})": r["sub_broker_id"]
+                    for r in summary_rows
+                }
+                pick_label = st.selectbox("Sub-Broker to record transfer for",
+                                          list(sb_pick_opts.keys()),
+                                          key="sb_transfer_pick")
+                pick_sb_id = sb_pick_opts[pick_label]
+                pick_row = next(r for r in summary_rows
+                                if r["sub_broker_id"] == pick_sb_id)
+                current_pay = payout_map.get(pick_sb_id, {})
+
+                with st.form(f"transfer_form_{pick_sb_id}_{period_key}"):
+                    tf1, tf2 = st.columns(2)
+                    with tf1:
+                        t_amt = st.number_input(
+                            "Amount Transferred (₹)",
+                            min_value=0.0,
+                            value=float(current_pay.get("transferred_amount") or 0),
+                            step=100.0,
+                        )
+                        t_date = st.date_input(
+                            "Transfer Date",
+                            value=(
+                                __import__("datetime").datetime.strptime(
+                                    current_pay["transfer_date"], "%Y-%m-%d"
+                                ).date()
+                                if current_pay.get("transfer_date")
+                                else __import__("datetime").date.today()
+                            ),
+                        )
+                    with tf2:
+                        t_ref = st.text_input(
+                            "Reference (UTR / Cheque / Note)",
+                            value=current_pay.get("transfer_reference") or "",
+                        )
+                        t_notes = st.text_input(
+                            "Notes",
+                            value=current_pay.get("transfer_notes") or "",
+                        )
+                    if st.form_submit_button("💾 Save Transfer",
+                                             type="primary"):
+                        record_payout(
+                            sb_id=pick_sb_id,
+                            period_type=period_type_key,
+                            period_key=period_key,
+                            brokerage_generated=float(pick_row["total_brokerage"]),
+                            share_amount=float(pick_row["sub_broker_share"]),
+                            transferred_amount=t_amt,
+                            transfer_date=t_date.strftime("%Y-%m-%d"),
+                            transfer_reference=t_ref,
+                            transfer_notes=t_notes,
+                        )
+                        st.success("Transfer recorded.")
+                        st.cache_data.clear()
+                        st.rerun()
+
+                # ── Client-level detail ──
+                st.markdown("#### 🔍 Client-level Detail")
+                detail_sb_opts = {
+                    r["name"]: r["sub_broker_id"] for r in summary_rows
+                }
+                det_sb_name = st.selectbox("Sub-Broker",
+                                            list(detail_sb_opts.keys()),
+                                            key="sb_detail_pick")
+                det_sb_id = detail_sb_opts[det_sb_name]
+
+                detail = _cached_sharing_detail(det_sb_id, period_type_key,
+                                                 period_key)
+                if detail:
+                    st.dataframe(
+                        pd.DataFrame([{
+                            "Client Code":  r["client_id"],
+                            "Client Name":  r["client_name"],
+                            "PAN":          r["pan"],
+                            "Txns":         r["txn_count"],
+                            "Brokerage":    r["brokerage"],
+                            "Sub-Broker Share": r["sub_broker_share"],
+                            "My Share":     r["my_share"],
+                        } for r in detail]),
+                        use_container_width=True,
+                        hide_index=True,
+                        column_config={
+                            "Brokerage":        st.column_config.NumberColumn(format="₹ %.2f"),
+                            "Sub-Broker Share": st.column_config.NumberColumn(format="₹ %.2f"),
+                            "My Share":         st.column_config.NumberColumn(format="₹ %.2f"),
+                        },
+                    )
+                else:
+                    st.info(f"No client brokerage for {det_sb_name} in {period_label}.")
+
+                # ── Transfer history ──
+                st.markdown("#### 📜 Transfer History")
+                all_payouts = _cached_payouts()
+                if not all_payouts:
+                    st.info("No transfers recorded yet.")
+                else:
+                    st.dataframe(
+                        pd.DataFrame([{
+                            "Sub-Broker":   p["sub_broker_name"],
+                            "Period Type":  p["period_type"],
+                            "Period":       p["period_key"],
+                            "Brokerage":    float(p["brokerage_generated"]),
+                            "Share":        float(p["share_amount"]),
+                            "Transferred":  float(p["transferred_amount"]),
+                            "Status":       (p["status"] or "pending").upper(),
+                            "Date":         p["transfer_date"] or "—",
+                            "Reference":    p["transfer_reference"] or "—",
+                            "Notes":        p["transfer_notes"] or "—",
+                        } for p in all_payouts]),
+                        use_container_width=True,
+                        hide_index=True,
+                        column_config={
+                            "Brokerage":   st.column_config.NumberColumn(format="₹ %.2f"),
+                            "Share":       st.column_config.NumberColumn(format="₹ %.2f"),
+                            "Transferred": st.column_config.NumberColumn(format="₹ %.2f"),
+                        },
+                    )
+
+                    del_opts = {
+                        f"#{p['id']} — {p['sub_broker_name']} {p['period_key']} "
+                        f"(₹{float(p['share_amount']):,.2f})": p["id"]
+                        for p in all_payouts
+                    }
+                    del_pick = st.selectbox("Delete a transfer record",
+                                            ["—"] + list(del_opts.keys()),
+                                            key="sb_del_payout_sel")
+                    if del_pick != "—" and st.button("🗑️ Delete",
+                                                     key="sb_del_payout_btn"):
+                        delete_payout(del_opts[del_pick])
+                        st.success("Deleted.")
+                        st.cache_data.clear()
+                        st.rerun()
 
 # ══════════════════════════════════════════════════════════════
 # ROUTING
